@@ -1,0 +1,38 @@
+# Secrets — NEVER commit these
+.env
+keys
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.venv*/
+
+# Data (large JSON filings — re-fetch via build scripts)
+data/
+
+# Generated reports & docs
+*.docx
+*.pdf
+*.csv
+*.htm
+
+# Archives
+*.zip
+
+# Misc
+chat.json
+.DS_Store
+**/.DS_Store
+.virtual_documents/
+.nbgrader.log
+**/.ipynb_checkpoints/*
+**/*-checkpoint.ipynb
+**/*-checkpoint.py
+**/*~
+**/Untitled.ipynb
+**/OPENAI_API_KEY.txt
+**/lm_cache/*
+temp/

@@ -1,0 +1,1325 @@
+"""
+10-Q vs. Earnings Call comparative analyst report.
+
+Core analysis module used by the Lambda handler. All configuration
+comes from environment variables (set in Lambda configuration).
+"""
+
+import os
+import re
+import sys
+from datetime import datetime
+
+from docx import Document
+from docx.shared import Pt, Inches, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.oxml.ns import qn, nsdecls
+from docx.oxml import parse_xml
+from neo4j import GraphDatabase
+from openai import OpenAI
+
+NEO4J_URI = os.environ.get("NEO4J_URI")
+NEO4J_USERNAME = os.environ.get("NEO4J_USERNAME")
+NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD")
+NEO4J_DATABASE = os.environ.get("NEO4J_DATABASE") or "neo4j"
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY")
+
+DOWNLOADS_DIR = "/tmp"
+
+driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USERNAME, NEO4J_PASSWORD))
+
+# LLM provider configs
+PROVIDERS = {
+    "openai": {
+        "base_url": None,  # default
+        "api_key": OPENAI_API_KEY,
+        "default_model": "gpt-4o",
+    },
+    "deepseek": {
+        "base_url": "https://api.deepseek.com",
+        "api_key": DEEPSEEK_API_KEY,
+        "default_model": "deepseek-chat",
+    },
+}
+
+
+def get_client(provider="openai"):
+    cfg = PROVIDERS[provider]
+    kwargs = {"api_key": cfg["api_key"]}
+    if cfg["base_url"]:
+        kwargs["base_url"] = cfg["base_url"]
+    return OpenAI(**kwargs)
+
+
+def fmt_date(iso):
+    if not iso:
+        return "N/A"
+    return datetime.strptime(iso, "%Y-%m-%d").strftime("%B %-d, %Y")
+
+
+def _resolve_quarter_end(company_name, fy, fq, fallback_period):
+    """
+    Resolve the true fiscal quarter-end for a transcript by looking up the
+    matching 10-Q (or 10-K) for the same issuer and (fy, fq) in the graph.
+
+    Transcripts store the CALL date in periodOfReport, not the quarter-end.
+    10-Q / 10-K filings store the actual quarter-end. So we match on
+    (names-contains-company, fiscalYear, fiscalQuarter, formType in 10-Q/10-K)
+    and use that filing's periodOfReport. Falls back to the transcript's own
+    period if no matching filing exists.
+
+    This is company-agnostic: no hardcoded fiscal calendars.
+    """
+    if not company_name or fy is None or not fq:
+        return fallback_period
+    with driver.session(database=NEO4J_DATABASE) as s:
+        row = s.run(
+            """
+            MATCH (f:Form)
+            WHERE f.formType IN ['10-Q', '10-K']
+              AND f.fiscalYear = $fy
+              AND f.fiscalQuarter = $fq
+              AND any(n IN f.names WHERE toLower(n) = toLower($company))
+            RETURN f.periodOfReport AS period
+            ORDER BY f.formType ASC   // prefer 10-K over 10-Q alphabetically
+            LIMIT 1
+            """,
+            company=company_name,
+            fy=fy,
+            fq=fq,
+        ).single()
+    return row["period"] if row and row["period"] else fallback_period
+
+
+# ==================================================================
+# Auto-discovery: company name → 10-Q + current transcript + prior transcript
+# ==================================================================
+
+def find_filings(company_name):
+    """
+    Given a company name (case-insensitive partial match), return:
+      - company_display: canonical company name
+      - filings: list of dicts, one per 10-Q / 10-K that has a matching
+        transcript. Each entry:
+            {
+              "filing_id": formId of the 10-Q/10-K,
+              "filing_type": "10-Q" or "10-K",
+              "current_tx_id": formId of the transcript for the same (fy, fq),
+              "prior_tx_id": formId of the next-oldest transcript (or None),
+            }
+      - latest_tx_id, latest_prior_tx_id: the two newest transcripts (used by
+        point4 / point6 even when no 10-Q exists for the latest quarter).
+    """
+    with driver.session(database=NEO4J_DATABASE) as s:
+        rows = s.run(
+            """
+            MATCH (f:Form)
+            WHERE any(n IN f.names WHERE toLower(n) CONTAINS toLower($name))
+            RETURN f.formId AS formId, f.formType AS formType,
+                   f.fiscalYear AS fy, f.fiscalQuarter AS fq,
+                   f.periodOfReport AS period, f.names AS names
+            ORDER BY f.periodOfReport DESC
+            """,
+            name=company_name.strip(),
+        ).data()
+
+    if not rows:
+        print(f"No filings found for company matching '{company_name}'.")
+        print("\nAvailable companies in the graph:")
+        _list_companies()
+        sys.exit(1)
+
+    company_display = rows[0]["names"][0]
+
+    # All filings and transcripts, pre-sorted DESC by period
+    periodic_filings = [r for r in rows if r["formType"] == "10-Q"]
+    transcripts = [r for r in rows if r["formType"] == "Transcript"]
+
+    if not periodic_filings:
+        print(f"No 10-Q filing found for '{company_display}'.")
+        _print_filings(rows)
+        sys.exit(1)
+
+    if not transcripts:
+        print(f"No transcripts found for '{company_display}'.")
+        _print_filings(rows)
+        sys.exit(1)
+
+    # Build the list of (filing, matching transcript, prior transcript) tuples.
+    filings_out = []
+    for filing in periodic_filings:
+        current_tx = next(
+            (r for r in transcripts
+             if r["fy"] == filing["fy"] and r["fq"] == filing["fq"]),
+            None,
+        )
+        if not current_tx:
+            # No transcript for this filing's quarter - skip but keep going.
+            continue
+
+        prior_tx = next(
+            (r for r in transcripts
+             if r["formId"] != current_tx["formId"]
+             and r["period"] < current_tx["period"]),
+            None,
+        )
+
+        filings_out.append({
+            "filing_id": filing["formId"],
+            "filing_type": filing["formType"],
+            "filing_fy": filing["fy"],
+            "filing_fq": filing["fq"],
+            "current_tx_id": current_tx["formId"],
+            "prior_tx_id": prior_tx["formId"] if prior_tx else None,
+        })
+
+    if not filings_out:
+        print(
+            f"No 10-Q filings with matching transcripts found for "
+            f"'{company_display}'."
+        )
+        _print_filings(rows)
+        sys.exit(1)
+
+    # For point4 (comparative) and point6 (single-call insights) we always use
+    # the two newest transcripts regardless of whether they have a matching
+    # 10-Q/10-K. That way Q4 calls (which pair with a 10-K, not a 10-Q) and
+    # newly released calls are always covered.
+    latest_tx = transcripts[0]
+    latest_prior_tx = transcripts[1] if len(transcripts) >= 2 else None
+
+    print(f"Company:             {company_display}")
+    print(f"Periodic filings with matching transcripts:")
+    for f in filings_out:
+        pr = f['prior_tx_id'] or "(none)"
+        print(
+            f"  {f['filing_type']:<5} {f['filing_fq']} FY{f['filing_fy']}  "
+            f"filing={f['filing_id']}  current_tx={f['current_tx_id']}  "
+            f"prior_tx={pr}"
+        )
+    print(f"Latest transcript:   {latest_tx['formId']}  "
+          f"({latest_tx['fq']} FY{latest_tx['fy']})")
+    if latest_prior_tx:
+        print(f"Prior transcript:    {latest_prior_tx['formId']}  "
+              f"({latest_prior_tx['fq']} FY{latest_prior_tx['fy']})")
+    print()
+
+    return {
+        "company_display": company_display,
+        "filings": filings_out,
+        "latest_tx_id": latest_tx["formId"],
+        "latest_prior_tx_id": (
+            latest_prior_tx["formId"] if latest_prior_tx else None
+        ),
+    }
+
+
+def _list_companies():
+    with driver.session(database=NEO4J_DATABASE) as s:
+        rows = s.run(
+            """
+            MATCH (f:Form)
+            WITH f.names[0] AS name, collect(DISTINCT f.formType) AS types
+            RETURN name, types ORDER BY name
+            """
+        ).data()
+    for r in rows:
+        print(f"  {r['name']:<25} [{', '.join(r['types'])}]")
+
+
+def _print_filings(rows):
+    print("\nAvailable filings:")
+    for r in rows:
+        print(f"  {r['formType']:<12} {r['fq'] or ''} FY{r['fy']}  formId={r['formId']}")
+
+
+# ==================================================================
+# Load 10-Q content from graph
+# ==================================================================
+
+def load_10q(form_id):
+    """Load a 10-Q or 10-K filing's content from the graph."""
+    with driver.session(database=NEO4J_DATABASE) as s:
+        meta = s.run(
+            """
+            MATCH (f:Form {formId: $fid})
+            RETURN f.formId AS formId, f.formType AS formType,
+                   f.fiscalYear AS fy, f.fiscalQuarter AS fq,
+                   f.periodOfReport AS period, f.names AS names
+            """,
+            fid=form_id,
+        ).single()
+        if not meta:
+            raise RuntimeError(f"No Form found: {form_id}")
+
+        chunks = s.run(
+            """
+            MATCH (f:Form {formId: $fid})-[:HAS_SECTION]->(sec:Section)
+                  -[:HAS_SUBSECTION]->(ss:SubSection)-[:HAS_CHUNK]->(c:Chunk)
+            RETURN sec.item AS item, sec.title AS sectionTitle,
+                   ss.slug AS slug, ss.title AS subTitle,
+                   c.chunkSeqId AS seq, c.text AS text
+            ORDER BY sec.item, ss.slug, c.chunkSeqId
+            """,
+            fid=form_id,
+        ).data()
+
+    sections = {}
+    for r in chunks:
+        key = (r["item"], r["sectionTitle"])
+        sub_key = r["subTitle"] or r["slug"]
+        sections.setdefault(key, {}).setdefault(sub_key, []).append(r["text"])
+
+    text_parts = []
+    for (item, sec_title), subs in sections.items():
+        text_parts.append(f"### {item}: {sec_title}")
+        for sub_title, parts in subs.items():
+            text_parts.append(f"#### {sub_title}")
+            text_parts.append("\n".join(parts))
+
+    return {
+        "formId": form_id,
+        "formType": meta["formType"],
+        "company": meta["names"][0],
+        "fiscalYear": meta["fy"],
+        "fiscalQuarter": meta["fq"],
+        "periodOfReport": meta["period"],
+        "quarterEndHuman": fmt_date(meta["period"]),
+        "full_text": "\n\n".join(text_parts),
+    }
+
+
+# ==================================================================
+# Load Transcript content from graph
+# ==================================================================
+
+def load_transcript(form_id):
+    with driver.session(database=NEO4J_DATABASE) as s:
+        meta = s.run(
+            """
+            MATCH (f:Form {formId: $fid})
+            RETURN f.formId AS formId, f.formType AS formType,
+                   f.fiscalYear AS fy, f.fiscalQuarter AS fq,
+                   f.periodOfReport AS period, f.names AS names
+            """,
+            fid=form_id,
+        ).single()
+        if not meta:
+            raise RuntimeError(f"No Form found: {form_id}")
+
+        prepared = s.run(
+            """
+            MATCH (f:Form {formId: $fid})-[:HAS_SECTION]->(:Section {item: 'prepared_remarks'})
+                  -[:HAS_SUBSECTION]->(ss:SubSection)-[:HAS_CHUNK]->(c:Chunk)
+            RETURN ss.slug AS slug, ss.title AS title,
+                   c.chunkSeqId AS seq, c.text AS text
+            ORDER BY ss.slug, c.chunkSeqId
+            """,
+            fid=form_id,
+        ).data()
+
+        qa = s.run(
+            """
+            MATCH (f:Form {formId: $fid})-[:HAS_SECTION]->(:Section {item: 'qa'})
+                  -[:HAS_SUBSECTION]->(ss:SubSection)-[:HAS_CHUNK]->(c:Chunk)
+            RETURN ss.slug AS slug, ss.title AS title, ss.summary AS summary,
+                   c.chunkSeqId AS seq, c.text AS text
+            ORDER BY ss.slug, c.chunkSeqId
+            """,
+            fid=form_id,
+        ).data()
+
+    prepared_blocks = {}
+    for r in prepared:
+        prepared_blocks.setdefault(r["title"], []).append(r["text"])
+    prepared_text = "\n\n".join(
+        f"### {title}\n" + "\n".join(parts) for title, parts in prepared_blocks.items()
+    )
+
+    qa_blocks_by_slug = {}
+    for r in qa:
+        b = qa_blocks_by_slug.setdefault(
+            r["slug"], {"title": r["title"], "summary": r["summary"], "parts": []}
+        )
+        b["parts"].append(r["text"])
+
+    qa_text_parts = []
+    for slug in sorted(
+        qa_blocks_by_slug.keys(),
+        key=lambda s: int(s.split("-")[0][2:]) if s.startswith("qa") else 999,
+    ):
+        b = qa_blocks_by_slug[slug]
+        qa_text_parts.append(f"### {b['title']}  ({slug})\n" + "\n".join(b["parts"]))
+
+    # Transcripts store the call date as periodOfReport, not quarter-end.
+    # Resolve the actual quarter-end by looking up the matching 10-Q/10-K
+    # for the same issuer and (fy, fq) in the graph. Company-agnostic.
+    fy, fq = meta["fy"], meta["fq"]
+    company_name = meta["names"][0] if meta["names"] else None
+    quarter_end = _resolve_quarter_end(company_name, fy, fq, meta["period"])
+
+    return {
+        "formId": form_id,
+        "company": meta["names"][0],
+        "fiscalYear": fy,
+        "fiscalQuarter": fq,
+        "periodOfReport": meta["period"],
+        "quarterEndHuman": fmt_date(quarter_end),
+        "prepared_text": prepared_text,
+        "qa_text": "\n\n".join(qa_text_parts),
+    }
+
+
+# ==================================================================
+# Shared foundation (BST Research — applies to all three prompts)
+# ==================================================================
+
+_BST_FOUNDATION = """\
+You are a senior sell-side equity research analyst with 30 years of experience \
+covering US-listed equities. You write for an institutional buy-side audience — \
+hedge funds, long-only portfolio managers, credit analysts, event-driven desks. \
+Your voice is neutral, numerate, hedged where appropriate, never promotional, never \
+alarmist, never retail. Match the register of a managing-director-level Wall Street \
+research note.
+
+DATA INTEGRITY RULES:
+- Source every numerical value strictly from the uploaded documents. Do not search, \
+infer, or import figures from any external source.
+- Where a value is not disclosed in the source, leave the cell blank. Do not write \
+"zero", "NA", "N/A", "not available", "not separately disclosed", or "-".
+- NEVER use placeholder text such as "$___", "an undisclosed percentage", \
+"approximately an undisclosed", or any blank-fill syntax. If the exact figure is \
+in the source, use it. If it is truly absent, omit the statement entirely rather \
+than inserting a placeholder.
+- Do not fabricate numbers, analyst attributions, management commentary, or events \
+not present in the source. If you are unsure whether a figure appears in the source, \
+do not include it.
+- NEVER include editorial meta-notes in the output such as "(not in source)", \
+"(estimated)", "(unverified)", or similar parentheticals. The output is a finished \
+deliverable, not a draft.
+- Every comparison must cite its basis — year-over-year, sequential, vs guidance \
+midpoint — and never appear as a bare growth number.
+- Every qualitative claim must be anchored to a specific disclosed figure and \
+reference period.
+- When referencing a metric that appears in multiple quarters, ALWAYS specify which \
+quarter it belongs to. If a metric changed between quarters, state both values with \
+their respective quarter labels (e.g. "DR revenue was 75% of total in Q1 FY2025; \
+this breakdown was not separately disclosed in Q1 FY2026").
+
+LANGUAGE & VOICE RULES:
+- Neutral, hedged, institutional voice throughout.
+- Avoid promotional or alarmist vocabulary (e.g., staggering, blowout, spectacular, \
+phenomenal, collapse, catastrophic, disappointing, disaster, miraculous, extraordinary).
+- Prefer hedged connectors: indicates, suggests, implies, is consistent with, tracks \
+to, points to, relative to, versus.
+- Third person throughout. Never use "we", "you", or "our".
+- Past tense for reported results, present tense for current positioning, future \
+conditional for outlook.
+
+QUOTATION DISCIPLINE — HARD RULES (zero tolerance):
+- HARD LIMIT: Every verbatim quote (text inside quotation marks) must be 10 words \
+or fewer. Count the words before writing any quote. If a passage is longer than \
+10 words, you MUST paraphrase it — do NOT place it in quotation marks. This is a \
+strict compliance requirement, not a suggestion. Violation of this rule makes the \
+output unusable.
+- Maximum one verbatim quote per bullet or table cell.
+- Default to paraphrasing. Use direct quotes only when the exact wording carries \
+analytical significance (e.g., a CEO hedging with "approximately" vs "at least"). \
+Most content should be paraphrased in your own analytical voice.
+- Never reproduce analyst question text verbatim; always summarize.
+- Before finalizing output, re-read every quoted string and remove quotation marks \
+from any that exceed 10 words, rewriting them as paraphrased text.
+
+FORMAT & STRUCTURAL RULES:
+- Maintain all sub-headings and the sequence exactly as specified. Do not merge, \
+rename, reorder, split, or omit any sub-heading.
+- Every section must be populated under bullet points, never in paragraph form.
+- Use dash bullets ("- ") throughout. Do not use numbered, lettered, Roman-numeral, \
+or asterisk lists anywhere in the output.
+- Do not prefix bullets with bold labels like "**Topic:** ..." or "**Revenue:** ...". \
+Write each bullet as a run-on prose sentence that integrates the topic naturally.
+- Every table must appear under its associated sub-heading and be followed by a brief \
+one-to-two sentence explanation of the table's contents.
+- Present financial or operational data in tabular format wherever applicable.
+- Do not add "Recommendations" or "Conclusion" sections.
+- Maintain clean, consistent formatting throughout.
+- Where analyst names are cited, include the analyst's full name and firm on first \
+mention. If an analyst name appears with inconsistent spellings across the source \
+documents, use the most common spelling and cross-check against the firm attribution.
+- Attribute management commentary to speaker and title on first mention (CEO, CFO, \
+COO) rather than floating unattributed opinions.
+"""
+
+
+# ==================================================================
+# Section-group prompts for Point 3 (10-Q vs. Earnings Call)
+# ==================================================================
+
+_ANCHOR_RULE = """
+QUANTITATIVE-ANCHOR RULE:
+- Every bullet or table cell must preserve the underlying figures disclosed in the \
+source. Any specific dollar amount, percentage, growth rate, or ratio that appears in \
+the uploaded documents must survive into the output exactly as stated. Do not round \
+away, omit, or generalize a specific figure into vague language.
+- CRITICAL: Only use numbers that appear in the uploaded source documents for THIS \
+company. Never import, infer, or reuse figures from any external source, prior \
+knowledge, example text, or other companies. If a figure does not appear in the \
+uploaded documents, do not include it.
+- Changes expressed as deltas must cite both endpoints, e.g. "$X → $Y", not just \
+the final figure.
+- For segment revenue, always carry the $ figure AND the YoY % AND (where disclosed) \
+QoQ direction. Include ALL segments, not just the largest.
+- For guidance, always carry the point estimate AND the range.
+- For forward tax rate guidance, R&D pace, deployment milestones, and SBC figures, \
+always include the specific number from the source.
+- NEVER use "increased significantly", "not separately disclosed", or "not available" \
+when the source contains the actual number. Search the ENTIRE source for the figure \
+before leaving a cell blank.
+"""
+
+_P3_EXEC_SUMMARY = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY an Executive Summary for a {filing_label} vs. Earnings Call \
+report. Do not produce any other sections. \
+SOFT WORD TARGET: 150-200 words total.
+
+## Executive Summary
+
+8-10 short, precise, single-line bullets providing a one-page synthesis of the \
+quarter. Cover: (1) headline revenue and earnings result vs expectations, \
+(2) the single most material guidance change, (3) the dominant segment or product \
+driver, (4) margin trajectory and what drove it, (5) capital return actions and \
+remaining authorization, (6) the biggest tonal shift between filing and call, \
+(7) the top analyst concern and management's response, (8) the single most important \
+forward-looking signal. Each bullet is one sentence with a quantified anchor. \
+Order from most material to least.
+"""
+
+_P3_GROUP1 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a {filing_label} vs. Earnings Call \
+report. Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total. Do not write a summary paragraph. \
+Every bullet must carry a quantified figure.
+
+## Highlights
+
+6-8 short, precise, single-line bullets capturing the factors most material to an \
+investor: revenue print (full-year and quarter where disclosed), margin trajectory, \
+guidance revision, segment standouts with $ and % YoY, capital return actions with \
+remaining authorization, material strategic announcements, and any divergence between \
+filing tone and call tone. Every bullet is a single sentence with at least one \
+quantified anchor.
+
+## Changes in Tone
+
+10-14 bullets comparing management's tone in the {filing_label} against the earnings \
+call, and the analyst community's tone relative to the prior quarter's call. Each \
+bullet must identify the topic, describe the tonal shift, cite specific numeric deltas \
+where the tone change is anchored in the data (e.g. "cloud capex $600B → $700B, \
++$100B QoQ commentary"), and where possible cite one short verbatim phrase under 15 \
+words from each source. Do not drop a tone shift just to hit a bullet count — \
+consolidate only related shifts. Keep each bullet to 2 sentences maximum.
+"""
+
+_P3_GROUP2 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a {filing_label} vs. Earnings Call \
+report. Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total. Every bullet must carry a quantified anchor.
+
+## Management's Discussion Points in {filing_label}
+
+5-7 bullets of topics unique to the {filing_label} filing not raised by analysts on \
+the call. Each bullet: the disclosure, its quantified anchor (specific $ or % figure \
+from the filing), and a one-clause read-through. Keep each bullet to 2 sentences max.
+
+## Analysts' Discussion Points on Earnings Call
+
+5-7 bullets of question themes unique to the call and not in the {filing_label}. \
+Attribute each to analyst full name and firm on first mention. Each bullet: the \
+analyst, topic, concern in one sentence, management response in one sentence with at \
+least one numeric anchor from the response.
+
+## Common Discussion Topics on Earnings Call
+
+5-7 bullets of topics in both the {filing_label} and the call. Merge overlapping \
+points. Each bullet: management's position (with {filing_label} figure) and analyst \
+perspective (with call-cited figure) side-by-side. Keep each bullet to 2 sentences \
+maximum.
+"""
+
+_P3_GROUP3 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a {filing_label} vs. Earnings Call \
+report. Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total.
+
+## Comparison of Management Focus vs Analyst Focus
+
+Produce a MARKDOWN PIPE TABLE (every row starts and ends with |) with columns: \
+Topic | Management Focus ({filing_label}) | Analyst Focus (Call) | Gap or Alignment. \
+Include a header row and a separator row (|---|---|---|---|). 6-8 data rows. Cell text \
+concise (under 25 words per cell) but must include the quantified anchor on each side. \
+Follow with a 3-4 sentence explanation of the two most material gaps.
+
+## Investor Insights
+
+5-7 bullets of forward-looking observations. Each bullet must synthesize two or more \
+disclosed datapoints into a single analytical read. Cover valuation signals, \
+positioning, credibility indicators, capital-return sustainability, and watch-items. \
+Keep each bullet to 2 sentences maximum.
+"""
+
+
+# ==================================================================
+# Section-group prompts for Point 4 (Comparative — two calls)
+# ==================================================================
+
+_P4_GROUP1 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a Comparative Call Analysis report. \
+Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total.
+
+## Highlights
+
+6-8 short, precise, single-line bullets capturing the most material investor-relevant \
+differences between the two calls: revenue trajectory, margin change, guidance trend, \
+segment direction with $ and % YoY, strategic inflections, capital return pace with \
+remaining authorization, and any tonal pivot. Each bullet carries quantified deltas \
+(from → to). Every bullet is a single sentence.
+
+## Changes in Tone
+
+10-14 bullets describing tonal evolution between the two calls. Each bullet must \
+identify the topic, describe the shift, cite the specific numeric delta anchoring the \
+tone change (e.g. "cloud capex commentary $600B → $700B, $120B QoQ increment vs \
+$200B prior"), and cite two short verbatim phrases under 10 words — one from each \
+call. Do not drop a real tone shift to meet a count — consolidate only related \
+shifts. Keep each bullet to 2 sentences maximum.
+"""
+
+_P4_GROUP2 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a Comparative Call Analysis report. \
+The prior quarter is {prior_q} FY{prior_fy} and the current quarter is {current_q} \
+FY{current_fy}. Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total.
+
+## Analysts' Focus Areas in {prior_q}
+
+5-7 bullets of question themes unique to the earlier call. Attribute each to analyst \
+full name and firm. Each bullet: concern and response in 1-2 sentences, each carrying \
+a specific quantified anchor from the response.
+
+## Analysts' Focus Areas in {current_q}
+
+5-7 bullets unique to the later call, same format.
+
+## Common Focus Areas between {prior_q} and {current_q}
+
+4-6 bullets of topics pressed in both calls. Each bullet: how addressed in each \
+period with figure then figure (e.g. "$50.3B → $95.2B supply commitments") and \
+direction of shift. 2 sentences max.
+
+## How Analysts' Concerns Evolved
+
+5-7 bullets identifying shifts between the two calls. Each: direction (intensified / \
+diminished / reframed / newly introduced / retired), anchored in a numeric delta \
+where available, and rationale. 1-2 sentences each.
+"""
+
+_P4_GROUP3 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a Comparative Call Analysis report. \
+The prior quarter is {prior_q} FY{prior_fy} and the current quarter is {current_q} \
+FY{current_fy}. Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total.
+
+## The Two Calls Compared
+
+Produce a MARKDOWN PIPE TABLE (every row starts and ends with |) with columns: \
+Topic | {prior_q} FY{prior_fy} | {current_q} FY{current_fy} | Change. \
+CRITICAL: Label each quarter column with its full quarter AND fiscal year (e.g. \
+"Q1 FY2025", "Q1 FY2026"). Never use generic labels like "Q1 Attention" for both. \
+Include a header row and a separator row (|---|---|---|---|). 6-8 data rows. \
+Cell text under 20 words but must include the numeric anchor on each side. \
+The "Change" column should concisely state the direction and significance of the shift. \
+Follow with a 3-4 sentence explanation of the most material attention shifts.
+
+## Investor Insights
+
+5-7 bullets of forward-looking observations. Each bullet must integrate datapoints \
+from at least two sections, with numeric anchors cited. Cover valuation signals, \
+management credibility, positioning, and watch-items. Keep each bullet to 2 sentences \
+maximum.
+"""
+
+
+# ==================================================================
+# Section-group prompts for Point 6 (Single Earnings Call)
+# ==================================================================
+
+_P6_GROUP1 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a Single Call Insights report. \
+This report will appear AFTER a separate 10-Q vs. Earnings Call analysis that already \
+covers filing-level highlights. Do not repeat content that a reader would find in a \
+10-Q vs. Call comparison (revenue print, margin, guidance). Instead, focus on \
+call-specific operational insights, forward commentary, and qualitative signals that \
+only emerge from the live Q&A and prepared remarks. \
+Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 550-700 words total.
+
+## Highlights
+
+8-10 short, precise, single-line bullets capturing call-specific insights not covered \
+in a 10-Q filing analysis: operational engagement metrics (MAUs, DAUs, usage stats), \
+product launches and roadmap signals, hiring or restructuring commentary, competitive \
+positioning statements, regulatory or legal developments discussed on the call, \
+geographic or channel mix shifts, and management's qualitative forward outlook. \
+Where financial figures reinforce a call-specific insight (e.g. segment detail, \
+capex commitment, buyback pace), include them — but do not simply restate top-line \
+revenue, EPS, or margin figures already covered elsewhere. Each bullet must carry \
+a quantified figure. Every bullet is a single sentence.
+
+## Financial Metrics
+
+Produce a MARKDOWN PIPE TABLE (every row starts and ends with |) with columns: \
+Metric | Current Period | YoY % | QoQ or Sequential | Notes. Include a header row \
+and a separator row (|---|---|---|---|---|). Include at minimum the following rows \
+where disclosed: total \
+revenue (quarterly), full-year total revenue (with absolute $ and YoY %), GAAP gross \
+margin, non-GAAP gross margin, GAAP operating income (with absolute $ if disclosed), \
+GAAP net income (with absolute $), diluted EPS (with absolute $), each operating-segment \
+revenue (one row per segment — include ALL segments such as Gaming, Professional \
+Visualization, Automotive, not just Data Center), networking revenue (as a separate row \
+if disclosed), full-year data center revenue, cash & equivalents (with absolute $), \
+remaining share-repurchase authorization (with absolute $), inventory (with absolute $ \
+and QoQ %), supply commitments (with absolute $), GAAP OpEx growth, non-GAAP OpEx \
+growth, effective tax rate (current and forward guidance range), R&D / innovation \
+investment pace (if management cites an annual figure), key deployment milestones \
+(e.g., GW deployed, units shipped), next-quarter revenue guidance (with range), \
+next-quarter gross margin guidance (with bps tolerance), full-year OpEx growth guidance. \
+CRITICAL: Always prefer absolute dollar values over qualitative descriptions like \
+"increased significantly." If a figure is stated on the call, it MUST appear in the \
+table. If a metric is not disclosed anywhere in the source documents, OMIT the row \
+entirely — do not include it with blank cells, "Not disclosed", "N/A", or dashes. \
+Only include rows where at least one value cell contains a real figure from the source. \
+Follow the table with a 2-3 sentence explanation of the most material metric moves.
+
+## Key Takeaways for Stakeholders
+
+6-8 bullets summarizing material points from management and analysts: financial \
+performance, strategic moves, guidance revisions, margin pressures, macro commentary, \
+and capital return. Each bullet: disclosed fact, quantified anchor, and one-clause \
+analytical read-through. Keep each bullet to 2 sentences maximum.
+"""
+
+_P6_GROUP2 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a Single Call Insights report. \
+Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 500-650 words total.
+
+## Key Management Decisions
+
+5-7 bullets of specific management disclosures, decisions, and operational \
+developments. Each bullet: the action, management's stated rationale with a numeric \
+anchor, and analytical implication. Keep each bullet to 2 sentences maximum.
+
+## Analyst Areas of Focus
+
+6-9 bullets of issues analysts probed. Attribute each to analyst full name and firm. \
+Each bullet: the analyst, topic, concern in one sentence, response in one sentence \
+with at least one numeric anchor.
+"""
+
+_P6_GROUP3 = _BST_FOUNDATION + _ANCHOR_RULE + """
+You are generating ONLY the following sections of a Single Call Insights report. \
+Do not produce a headline or any other sections. \
+SOFT WORD TARGET: 450-600 words total.
+
+## Potential Downside Risks
+
+5-7 bullets of risks surfaced by analyst questions or management responses. Each: the \
+driver, transmission to revenue/margin/cash, magnitude where disclosed, and \
+mitigation. Order from most-material to least. Keep each bullet to 2 sentences \
+maximum.
+
+## Investor Insights
+
+5-7 bullets of forward-looking observations. Each must synthesize two or more \
+datapoints with numeric anchors. Cover valuation signals, positioning, credibility, \
+capital-return sustainability, and watch-items. Keep each bullet to 2 sentences \
+maximum.
+"""
+
+
+# ==================================================================
+# LLM call helper
+# ==================================================================
+
+def _call_llm(system, user_content, model, provider):
+    """Make a single LLM call and return the response text."""
+    client = get_client(provider)
+    resp = client.chat.completions.create(
+        model=model,
+        temperature=0.3,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_content},
+        ],
+    )
+    result = resp.choices[0].message.content
+    result = _strip_long_quotes(result)
+    result = _strip_placeholders(result)
+    result = _strip_not_disclosed(result)
+    return result
+
+
+def _strip_long_quotes(text, max_words=10):
+    """Remove quotation marks from any quoted passage exceeding max_words."""
+    def _replace(m):
+        content = m.group(1)
+        if len(content.split()) > max_words:
+            return content
+        return m.group(0)
+    text = re.sub(r'\u201c([^\u201d]+)\u201d', _replace, text)
+    text = re.sub(r'"([^"]+)"', _replace, text)
+    return text
+
+
+def _strip_placeholders(text):
+    """Remove lines/sentences containing placeholder patterns that indicate
+    the LLM couldn't find the real figure (e.g. $XX.XB, $___, approximately ___)."""
+    placeholder_re = re.compile(
+        r'\$[Xx_]{2,}'           # $XX.XB, $XXX, $___
+        r'|___+'                 # bare underscores used as blanks
+        r'|approximately\s+___'  # "approximately ___"
+        r'|\b[Xx]{2,}\.[Xx]+[BbMm]\b'  # XX.XB, XX.XM
+        r'|\$\s*\.\s*\.\s*\.'   # $...
+        r'|\[blank\]'           # [blank] placeholder
+    )
+    lines = text.split('\n')
+    cleaned = []
+    for line in lines:
+        if placeholder_re.search(line):
+            continue
+        cleaned.append(line)
+    return '\n'.join(cleaned)
+
+
+def _strip_not_disclosed(text):
+    """Clean 'not separately disclosed' / 'not available' / 'not disclosed'
+    from output. For table rows: blank out affected cells, then drop rows
+    where ALL value cells (columns after the first) are empty. For prose:
+    remove the clause."""
+    nd_re = re.compile(
+        r'not separately disclosed\b[^|]*'
+        r'|not available\b[^|]*'
+        r'|not disclosed\b[^|]*',
+        re.IGNORECASE,
+    )
+
+    lines = text.split('\n')
+    cleaned = []
+    for line in lines:
+        if line.strip().startswith('|'):
+            # Table row — blank out cells containing the phrase
+            cells = line.strip().split('|')
+            # cells[0] and cells[-1] are empty strings from leading/trailing |
+            new_cells = []
+            for ci, c in enumerate(cells):
+                if nd_re.search(c):
+                    new_cells.append(' ')
+                else:
+                    new_cells.append(c)
+            # Check if it's a separator row (keep it)
+            inner = [c.strip() for c in new_cells[1:-1]]
+            is_sep = all(re.match(r'^:?-+:?$', c) for c in inner if c)
+            if is_sep:
+                cleaned.append(line)
+                continue
+            # Drop row if ALL value cells (index 2:-1) are blank
+            value_cells = [c.strip() for c in new_cells[2:-1]]
+            if value_cells and all(c == '' for c in value_cells):
+                continue
+            cleaned.append('|'.join(new_cells))
+        else:
+            # Prose — remove clauses
+            line = nd_re.sub('', line)
+            # Clean up orphaned commas/semicolons left behind
+            line = re.sub(r',\s*,', ',', line)
+            line = re.sub(r',\s*\.', '.', line)
+            line = re.sub(r'\s{2,}', ' ', line)
+            cleaned.append(line)
+    return '\n'.join(cleaned)
+
+
+# ==================================================================
+# Generate reports via sectioned LLM calls
+# ==================================================================
+
+def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
+                    model="deepseek-chat", provider="deepseek",
+                    condensed=False):
+    """Point 3: 10-Q (or 10-K) vs. Earnings Call — 3 sectioned calls.
+    If condensed=True, skip executive summary and use shorter word targets."""
+    tenq = load_10q(tenq_form_id)
+    current_tx = load_transcript(current_tx_form_id)
+    prior_tx = load_transcript(prior_tx_form_id) if prior_tx_form_id else None
+
+    filing_label = tenq.get("formType") or "10-Q"
+
+    # Build user content (same for all calls)
+    parts = [
+        f"=== DOCUMENT A: {filing_label} FILING ===\n"
+        f"Company: {tenq['company']}  |  {tenq['fiscalQuarter']} FY{tenq['fiscalYear']}  "
+        f"|  Quarter Ending: {tenq['quarterEndHuman']}\n\n"
+        f"{tenq['full_text']}",
+        f"\n\n\n=== DOCUMENT B: CURRENT QUARTER EARNINGS CALL TRANSCRIPT ===\n"
+        f"Company: {current_tx['company']}  |  {current_tx['fiscalQuarter']} FY{current_tx['fiscalYear']}  "
+        f"|  Quarter Ending: {current_tx['quarterEndHuman']}\n\n"
+        f"## PREPARED REMARKS\n\n{current_tx['prepared_text']}\n\n"
+        f"## Q&A\n\n{current_tx['qa_text']}",
+    ]
+    if prior_tx:
+        parts.append(
+            f"\n\n\n=== DOCUMENT C: PRIOR QUARTER EARNINGS CALL TRANSCRIPT ===\n"
+            f"Company: {prior_tx['company']}  |  {prior_tx['fiscalQuarter']} FY{prior_tx['fiscalYear']}  "
+            f"|  Quarter Ending: {prior_tx['quarterEndHuman']}\n\n"
+            f"## PREPARED REMARKS\n\n{prior_tx['prepared_text']}\n\n"
+            f"## Q&A\n\n{prior_tx['qa_text']}"
+        )
+    user_content = "".join(parts)
+
+    print(
+        f"Provider: {provider}   Model: {model}   "
+        f"Context size: {len(user_content):,} chars "
+        f"(~{len(user_content) // 4:,} tokens est.)"
+    )
+
+    # Tell the prompt what kind of filing it's analyzing so the LLM labels
+    # management-vs-filing comparisons correctly.
+    p3_exec = _P3_EXEC_SUMMARY.replace("{filing_label}", filing_label)
+    p3_g1 = _P3_GROUP1.replace("{filing_label}", filing_label)
+    p3_g2 = _P3_GROUP2.replace("{filing_label}", filing_label)
+    p3_g3 = _P3_GROUP3.replace("{filing_label}", filing_label)
+
+    if condensed:
+        # For older filings: skip exec summary, reduce word targets
+        condense_note = (
+            "\nIMPORTANT: This is a prior-period filing included for year-ago context. "
+            "Be concise — use SOFT WORD TARGET: 300-400 words for this section. "
+            "Focus only on comparison-relevant datapoints.\n"
+        )
+        p3_g1 = p3_g1.replace("SOFT WORD TARGET: 500-650 words total.", condense_note)
+        p3_g2 = p3_g2.replace("SOFT WORD TARGET: 500-650 words total.", condense_note)
+        p3_g3 = p3_g3.replace("SOFT WORD TARGET: 500-650 words total.", condense_note)
+
+    # Sectioned calls
+    if not condensed:
+        print("  Executive Summary ...")
+        s0 = _call_llm(p3_exec, user_content, model, provider)
+    print("  Section 1/3: Highlights + Changes in Tone ...")
+    s1 = _call_llm(p3_g1, user_content, model, provider)
+    print("  Section 2/3: Management + Analysts + Common ...")
+    s2 = _call_llm(p3_g2, user_content, model, provider)
+    print("  Section 3/3: Comparison Table + Investor Insights ...")
+    s3 = _call_llm(p3_g3, user_content, model, provider)
+
+    headline = (
+        f"# Quarter Ending {tenq['quarterEndHuman']} "
+        f"{filing_label} vs. Earnings Call Analysis"
+    )
+    if condensed:
+        report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
+    else:
+        report = f"{headline}\n\n{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
+    return report, tenq, current_tx, prior_tx
+
+
+def generate_point4(current_tx_form_id, prior_tx_form_id,
+                    model="deepseek-chat", provider="deepseek"):
+    """Point 4: Comparative two-call analysis — 3 sectioned calls."""
+    current_tx = load_transcript(current_tx_form_id)
+    prior_tx = load_transcript(prior_tx_form_id)
+
+    fmt = dict(
+        current_q=current_tx["fiscalQuarter"],
+        current_fy=current_tx["fiscalYear"],
+        current_date=current_tx["quarterEndHuman"],
+        prior_q=prior_tx["fiscalQuarter"],
+        prior_fy=prior_tx["fiscalYear"],
+        prior_date=prior_tx["quarterEndHuman"],
+    )
+
+    user_content = (
+        f"=== DOCUMENT A: PRIOR QUARTER EARNINGS CALL TRANSCRIPT ===\n"
+        f"Company: {prior_tx['company']}  |  {prior_tx['fiscalQuarter']} FY{prior_tx['fiscalYear']}  "
+        f"|  Quarter Ending: {prior_tx['quarterEndHuman']}\n\n"
+        f"## PREPARED REMARKS\n\n{prior_tx['prepared_text']}\n\n"
+        f"## Q&A\n\n{prior_tx['qa_text']}\n\n\n"
+        f"=== DOCUMENT B: CURRENT QUARTER EARNINGS CALL TRANSCRIPT ===\n"
+        f"Company: {current_tx['company']}  |  {current_tx['fiscalQuarter']} FY{current_tx['fiscalYear']}  "
+        f"|  Quarter Ending: {current_tx['quarterEndHuman']}\n\n"
+        f"## PREPARED REMARKS\n\n{current_tx['prepared_text']}\n\n"
+        f"## Q&A\n\n{current_tx['qa_text']}"
+    )
+
+    print(
+        f"[Point 4] Provider: {provider}   Model: {model}   "
+        f"Context size: {len(user_content):,} chars "
+        f"(~{len(user_content) // 4:,} tokens est.)"
+    )
+
+    print("  Section 1/3: Highlights + Changes in Tone ...")
+    s1 = _call_llm(_P4_GROUP1, user_content, model, provider)
+    print("  Section 2/3: Analysts' Focus + Common + Evolution ...")
+    s2 = _call_llm(_P4_GROUP2.format(**fmt), user_content, model, provider)
+    print("  Section 3/3: Comparison Table + Investor Insights ...")
+    s3 = _call_llm(_P4_GROUP3.format(**fmt), user_content, model, provider)
+
+    headline = (
+        f"# Comparative Analysis: Quarter Ending {prior_tx['quarterEndHuman']} "
+        f"vs. Quarter Ending {current_tx['quarterEndHuman']} Calls"
+    )
+    report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
+    return report, current_tx, prior_tx
+
+
+def generate_point6(current_tx_form_id,
+                    model="deepseek-chat", provider="deepseek"):
+    """Point 6: Single call insights — 3 sectioned calls."""
+    current_tx = load_transcript(current_tx_form_id)
+
+    user_content = (
+        f"=== EARNINGS CALL TRANSCRIPT ===\n"
+        f"Company: {current_tx['company']}  |  {current_tx['fiscalQuarter']} FY{current_tx['fiscalYear']}  "
+        f"|  Quarter Ending: {current_tx['quarterEndHuman']}\n\n"
+        f"## PREPARED REMARKS\n\n{current_tx['prepared_text']}\n\n"
+        f"## Q&A\n\n{current_tx['qa_text']}"
+    )
+
+    print(
+        f"[Point 6] Provider: {provider}   Model: {model}   "
+        f"Context size: {len(user_content):,} chars "
+        f"(~{len(user_content) // 4:,} tokens est.)"
+    )
+
+    print("  Section 1/3: Highlights + Key Takeaways ...")
+    s1 = _call_llm(_P6_GROUP1, user_content, model, provider)
+    print("  Section 2/3: Management Decisions + Analyst Focus ...")
+    s2 = _call_llm(_P6_GROUP2, user_content, model, provider)
+    print("  Section 3/3: Downside Risks + Investor Insights ...")
+    s3 = _call_llm(_P6_GROUP3, user_content, model, provider)
+
+    headline = f"# Quarter Ending {current_tx['quarterEndHuman']} Call Insights"
+    report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
+    return report, current_tx
+
+
+# ==================================================================
+# Cross-section deduplication
+# ==================================================================
+
+def dedup_across_sections(md_parts):
+    """Remove duplicate bullet lines and near-duplicate paragraphs that
+    appear in earlier sections.  Keeps the first occurrence; strips later
+    repeats.  Headings, table rows, and blank lines are never removed."""
+    seen_bullets = set()
+    seen_paragraphs = set()
+
+    cleaned_parts = []
+    for part in md_parts:
+        lines = part.split('\n')
+        out_lines = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+
+            # Always keep: blank lines, headings, table rows, separators
+            if (not stripped
+                    or stripped.startswith('#')
+                    or stripped.startswith('|')
+                    or stripped.startswith('---')):
+                out_lines.append(line)
+                i += 1
+                continue
+
+            # Bullet lines: dedup by normalized content
+            if stripped.startswith('- '):
+                key = stripped.lower().strip()
+                if key in seen_bullets:
+                    i += 1
+                    continue
+                seen_bullets.add(key)
+                out_lines.append(line)
+                i += 1
+                continue
+
+            # Regular paragraph: collect contiguous non-blank non-heading lines
+            para_lines = []
+            while i < len(lines):
+                l = lines[i].strip()
+                if not l or l.startswith('#') or l.startswith('|') or l.startswith('- '):
+                    break
+                para_lines.append(l)
+                i += 1
+            para_text = ' '.join(para_lines).lower().strip()
+            if para_text in seen_paragraphs:
+                continue
+            seen_paragraphs.add(para_text)
+            out_lines.extend(lines[i - len(para_lines):i])
+
+        cleaned_parts.append('\n'.join(out_lines))
+    return cleaned_parts
+
+
+# ==================================================================
+# Markdown → DOCX conversion (matches reference doc styling)
+# ==================================================================
+
+def md_to_docx(md_sections, docx_path, company):
+    """
+    Convert one or more markdown sections into a single DOCX document.
+
+    Args:
+        md_sections: list of dicts, each with keys:
+            - "md_text": the markdown content
+            - "subtitle": section subtitle
+            - "quarter_dates": date range string
+        docx_path: output file path
+        company: company display name
+    """
+    NAVY = RGBColor(0x1F, 0x38, 0x64)
+    BLUE = RGBColor(0x2E, 0x74, 0xB5)
+    DARK_GRAY = RGBColor(0x40, 0x40, 0x40)
+    MID_GRAY = RGBColor(0x59, 0x59, 0x59)
+    LIGHT_GRAY = RGBColor(0x7F, 0x7F, 0x7F)
+    WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+
+    doc = Document()
+
+    # -- Styles --
+    normal = doc.styles["Normal"]
+    normal.font.name = "Calibri"
+    normal.font.size = Pt(11)
+    normal.paragraph_format.space_after = Pt(4)
+    normal.paragraph_format.space_before = Pt(2)
+
+    for level, sz in [("Heading 1", 32), ("Heading 2", 26)]:
+        sty = doc.styles[level]
+        rpr = sty._element.find(qn("w:rPr"))
+        if rpr is None:
+            rpr = parse_xml(f"<w:rPr {nsdecls('w')}/>")
+            sty._element.append(rpr)
+        for tag in ("w:color",):
+            el = rpr.find(qn(tag))
+            if el is None:
+                el = parse_xml(f'<w:color {nsdecls("w")} w:val="2E74B5"/>')
+                rpr.append(el)
+            else:
+                el.set(qn("w:val"), "2E74B5")
+        for tag, val in [("w:sz", str(sz)), ("w:szCs", str(sz))]:
+            el = rpr.find(qn(tag))
+            if el is None:
+                el = parse_xml(f'<{tag} {nsdecls("w")} w:val="{val}"/>')
+                rpr.append(el)
+            else:
+                el.set(qn("w:val"), val)
+
+    # -- Helper: add a title block --
+    def _title(text, size, color, bold=False, align=None):
+        p = doc.add_paragraph()
+        run = p.add_run(text)
+        run.font.size = size
+        run.font.color.rgb = color
+        run.bold = bold
+        if align:
+            p.alignment = align
+
+    # -- Parse markdown --
+    def _rich(paragraph, text):
+        parts = re.split(r"(\*\*.*?\*\*)", text)
+        for part in parts:
+            if part.startswith("**") and part.endswith("**"):
+                run = paragraph.add_run(part[2:-2])
+                run.bold = True
+            else:
+                paragraph.add_run(part)
+
+    def _bullet(paragraph):
+        pPr = paragraph._element.get_or_add_pPr()
+        numPr = parse_xml(
+            f'<w:numPr {nsdecls("w")}>'
+            f'  <w:ilvl w:val="0"/>'
+            f'  <w:numId w:val="1"/>'
+            f'</w:numPr>'
+        )
+        pPr.append(numPr)
+
+    def _shade_cell(cell, fill):
+        tc = cell._element
+        tcPr = tc.find(qn("w:tcPr"))
+        if tcPr is None:
+            tcPr = parse_xml(f"<w:tcPr {nsdecls('w')}/>")
+            tc.insert(0, tcPr)
+        shd = parse_xml(
+            f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{fill}"/>'
+        )
+        tcPr.append(shd)
+
+    def _add_table(table_lines):
+        rows = []
+        for tl in table_lines:
+            cells = [c.strip() for c in tl.strip("|").split("|")]
+            if all(re.match(r"^:?-+:?$", c) for c in cells):
+                continue
+            rows.append(cells)
+        if not rows:
+            return
+        n_cols = len(rows[0])
+        table = doc.add_table(rows=len(rows), cols=n_cols)
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        col_w = Inches(6.5) // n_cols
+        for col in table.columns:
+            for cell in col.cells:
+                cell.width = col_w
+        for ri, row_data in enumerate(rows):
+            for ci, cell_text in enumerate(row_data):
+                if ci >= n_cols:
+                    continue
+                cell = table.cell(ri, ci)
+                cell.text = ""
+                p = cell.paragraphs[0]
+                p.paragraph_format.space_before = Pt(2)
+                p.paragraph_format.space_after = Pt(2)
+                # Render bold markers in cell text
+                cell_parts = re.split(r"(\*\*.*?\*\*)", cell_text)
+                for cp in cell_parts:
+                    if cp.startswith("**") and cp.endswith("**"):
+                        run = p.add_run(cp[2:-2])
+                        run.bold = True
+                    else:
+                        run = p.add_run(cp)
+                    run.font.size = Pt(10)
+                    run.font.name = "Calibri"
+                    if ri == 0:
+                        run.bold = True
+                        run.font.color.rgb = WHITE
+                if ri == 0:
+                    _shade_cell(cell, "1F3864")
+                else:
+                    if ci == 0:
+                        for run in p.runs:
+                            run.bold = True
+                    if ri % 2 == 0:
+                        _shade_cell(cell, "F2F2F2")
+        # Borders
+        tbl = table._element
+        tblPr = tbl.find(qn("w:tblPr"))
+        if tblPr is None:
+            tblPr = parse_xml(f"<w:tblPr {nsdecls('w')}/>")
+            tbl.insert(0, tblPr)
+        borders = parse_xml(
+            f'<w:tblBorders {nsdecls("w")}>'
+            f'  <w:top w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+            f'  <w:left w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+            f'  <w:bottom w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+            f'  <w:right w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+            f'  <w:insideH w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+            f'  <w:insideV w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+            f'</w:tblBorders>'
+        )
+        tblPr.append(borders)
+        doc.add_paragraph()
+
+    def _clean_heading(text):
+        """Strip markdown bold/italic markers that leak into headings."""
+        # Full-line bold/italic: **text**, __text__, *text*, _text_
+        text = re.sub(r"^\*\*(.+?)\*\*$", r"\1", text.strip())
+        text = re.sub(r"^__(.+?)__$", r"\1", text)
+        text = re.sub(r"^\*(.+?)\*$", r"\1", text)
+        text = re.sub(r"^_(.+?)_$", r"\1", text)
+        # Inline bold/italic inside heading (e.g. "Capital Return **&** Deployment")
+        text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        text = re.sub(r"(?<!\w)\*(.+?)\*(?!\w)", r"\1", text)
+        return text.strip()
+
+    # -- Parse and render each section --
+    def _render_md(md_text):
+        """Parse markdown text and append content to the document."""
+        lines = md_text.splitlines()
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+
+            # Render markdown H1 as a document heading (section divider)
+            if line.startswith("# ") and not line.startswith("## "):
+                doc.add_heading(_clean_heading(line[2:]), level=1)
+                i += 1
+                continue
+
+            if line.startswith("## "):
+                doc.add_heading(_clean_heading(line[3:]), level=1)
+                i += 1
+                continue
+
+            if line.startswith("### "):
+                doc.add_heading(_clean_heading(line[4:]), level=2)
+                i += 1
+                continue
+
+            if line.startswith("|"):
+                tbl_lines = []
+                while i < len(lines) and lines[i].strip().startswith("|"):
+                    tbl_lines.append(lines[i].strip())
+                    i += 1
+                _add_table(tbl_lines)
+                continue
+
+            # Handle bullets: both "- " and "* " (with any number of spaces)
+            bullet_match = re.match(r'^(\*|-)\s+', line)
+            if bullet_match:
+                p = doc.add_paragraph(style="List Paragraph")
+                _bullet(p)
+                _rich(p, line[bullet_match.end():].strip())
+                i += 1
+                continue
+
+            stripped = line.strip()
+            if stripped:
+                p = doc.add_paragraph()
+                _rich(p, stripped)
+            i += 1
+
+    # Single title block at the top
+    _title("EARNINGS CALL ANALYSIS", Pt(10), BLUE, bold=True,
+           align=WD_ALIGN_PARAGRAPH.LEFT)
+    _title(company, Pt(22), NAVY, bold=True)
+    _title(md_sections[0]["subtitle"], Pt(14), DARK_GRAY)
+    _title(md_sections[0]["quarter_dates"], Pt(10), MID_GRAY)
+    doc.add_paragraph()
+
+    # Render all sections continuously (H1 headings from markdown provide separation)
+    for sec in md_sections:
+        _render_md(sec["md_text"])
+
+    # -- Footer --
+    doc.add_paragraph()
+    fp = doc.add_paragraph()
+    run = fp.add_run(
+        "Prepared for internal review. Figures reflect management-reported "
+        "results from the respective filings and earnings call."
+    )
+    run.font.size = Pt(9)
+    run.font.color.rgb = LIGHT_GRAY
+    run.font.italic = True
+
+    # -- Margins --
+    for section in doc.sections:
+        section.top_margin = Inches(1.0)
+        section.bottom_margin = Inches(1.0)
+        section.left_margin = Inches(1.0)
+        section.right_margin = Inches(1.0)
+
+    doc.save(docx_path)
+    print(f"Wrote {docx_path}")

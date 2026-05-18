@@ -1,0 +1,10 @@
+{
+  "company": "NVIDIA",
+  "mode": "all",
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "calls": [
+    {"year": 2026, "quarter": "Q3"},
+    {"year": 2026, "quarter": "Q2"}
+  ]
+}
