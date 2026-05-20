@@ -191,6 +191,18 @@ KNOWN_ANALYSTS = {
     "bill lacey": "Bill Lacey",
     # Applied Digital CFO
     "saidal momand": "Seidel Momand",
+    # Apple — incoming CEO
+    "john tarnas": "John Ternus",
+    # Apple — CFO
+    "kevin parekh": "Kevan Parekh",
+    # Apple / Morgan Stanley
+    "eric woodring": "Erik Woodring",
+    # Apple / Bank of America
+    "wamsi moen": "Wamsi Mohan",
+    # Apple / J.P. Morgan
+    "pramik chatterjee": "Samik Chatterjee",
+    # Apple / Wells Fargo
+    "aaron rekers": "Aaron Rakers",
 }
 
 # Build a regex pattern for firm name correction (longest match first)
@@ -888,6 +900,31 @@ Most content should be paraphrased in your own analytical voice.
 - Never reproduce analyst question text verbatim; always summarize.
 - Before finalizing output, re-read every quoted string and remove quotation marks \
 from any that exceed 10 words, rewriting them as paraphrased text.
+- VERBATIM CHECK: Every phrase you place inside quotation marks MUST appear as an \
+exact substring in the source transcript for the quarter you are attributing it to. \
+If you cannot find the exact words in that quarter's transcript, do NOT quote them — \
+paraphrase instead. Misattributing a quote to the wrong quarter is a critical error.
+- CROSS-QUARTER ATTRIBUTION: When comparing Q1 vs Q2 (or any two quarters), verify \
+that every quote and every dollar figure is attributed to the correct quarter's \
+transcript. A quote from the Q2 call must NOT be presented as a Q1 quote, and vice \
+versa. Before writing any "Q1: [quote]" or "Q2: [quote]" comparison, re-read BOTH \
+transcripts to confirm which call the phrase actually appears in.
+
+DOLLAR FIGURE INTEGRITY — ZERO TOLERANCE:
+- Every specific dollar amount in your output must be traceable to an exact match in \
+the source documents. Do NOT synthesize, infer, or round figures from context.
+- If a dollar figure does not appear verbatim in the transcript or 10-Q, do NOT \
+include it. Fabricating a dollar figure (e.g. "$1.4B tariff impact") that does not \
+exist in the source is a critical defect.
+- When the source discusses something qualitatively without a specific dollar figure, \
+describe it qualitatively. Do not convert qualitative commentary into a fabricated \
+number.
+
+REGULATORY AND LEGISLATION NAMES:
+- Copy regulatory acronyms and legislation names exactly from the source documents. \
+Common example: the International Emergency Economic Powers Act is abbreviated \
+"IEEPA" (not "IEPA"). Always verify the spelling from the source before using any \
+acronym.
 
 FORMAT & STRUCTURAL RULES:
 - Maintain all sub-headings and the sequence exactly as specified. Do not merge, \
@@ -943,26 +980,38 @@ QoQ direction. Include ALL segments, not just the largest.
 - For guidance, always carry the point estimate AND the range.
 - For forward tax rate guidance, R&D pace, deployment milestones, and SBC figures, \
 always include the specific number from the source.
-- NEVER use "increased significantly", "not separately disclosed", or "not available" \
-when the source contains the actual number. Search the ENTIRE source for the figure \
-before leaving a cell blank.
+- NEVER use "increased significantly", "not separately disclosed", "not available", \
+or "an undisclosed percentage" when the source contains the actual number. Search \
+the ENTIRE source for the figure before leaving a cell blank.
+- CRITICAL: When summarizing a 10-Q disclosure, re-read the EXACT passage in the \
+10-Q before writing your summary. If the 10-Q states specific percentages (e.g. \
+"30% and 34%"), you MUST include those figures. Do NOT write "undisclosed" or \
+"not separately disclosed" for data that IS disclosed in the filing. This is a \
+critical compliance failure.
+- When your output makes a claim about what the 10-Q says or does not say, verify \
+BOTH halves of the claim. Do not assert "the 10-Q contains X" and "the 10-Q \
+does not mention Y" in the same sentence unless both are verified. Internally \
+contradictory statements about the filing are critical errors.
 """
 
 _P3_EXEC_SUMMARY = _BST_FOUNDATION + _ANCHOR_RULE + """
 You are generating ONLY an Executive Summary for a {filing_label} vs. Earnings Call \
-report. Do not produce any other sections. \
+report. This summary will be placed at the top of the first section (not as a \
+standalone pre-section block). Do not produce any other sections. \
 SOFT WORD TARGET: 150-200 words total.
 
 ## Executive Summary
 
-8-10 short, precise, single-line bullets providing a one-page synthesis of the \
-quarter. Cover: (1) headline revenue and earnings result vs expectations, \
+6-8 short, precise, single-line bullets providing a synthesis of the quarter. \
+Cover: (1) headline revenue and earnings result vs expectations, \
 (2) the single most material guidance change, (3) the dominant segment or product \
 driver, (4) margin trajectory and what drove it, (5) capital return actions and \
 remaining authorization, (6) the biggest tonal shift between filing and call, \
 (7) the top analyst concern and management's response, (8) the single most important \
 forward-looking signal. Each bullet is one sentence with a quantified anchor. \
-Order from most material to least.
+Order from most material to least. Do NOT mention any new product launches, \
+executive transitions, or other facts unless you can verify them in the source \
+documents with an exact name or figure.
 """
 
 _P3_GROUP1 = _BST_FOUNDATION + _ANCHOR_RULE + """
@@ -1026,13 +1075,13 @@ SOFT WORD TARGET: 500-650 words total.
 
 You MUST produce a MARKDOWN PIPE TABLE. This is MANDATORY — do NOT substitute prose paragraphs. \
 Every row starts and ends with |. Columns: \
-Topic | Management Focus ({filing_label}) | Analyst Focus (Call) | Gap or Alignment. \
+Aspect | Management Emphasis in {filing_label} | Analyst Queries in Earnings Call | Key Differences/Gaps. \
 Include a header row and a separator row. 6-8 data rows. Cell text \
 concise (under 25 words per cell) but must include the quantified anchor on each side.
 
 EXACT FORMAT (follow this structure):
 
-| Topic | Management Focus ({filing_label}) | Analyst Focus (Call) | Gap or Alignment |
+| Aspect | Management Emphasis in {filing_label} | Analyst Queries in Earnings Call | Key Differences/Gaps |
 |---|---|---|---|
 | Revenue | $X.XB disclosed in filing | Pressed on +X% growth sustainability | Aligned on magnitude |
 
@@ -1071,7 +1120,11 @@ remaining authorization, and any tonal pivot. Each bullet carries quantified del
 identify the topic, describe the shift, cite the specific numeric delta anchoring the \
 tone change (e.g. "cloud capex commentary $600B → $700B, $120B QoQ increment vs \
 $200B prior"), and cite two short verbatim phrases under 10 words — one from each \
-call. Do not drop a real tone shift to meet a count — consolidate only related \
+call. CRITICAL: Before attributing any quote or dollar figure to a specific quarter, \
+re-read that quarter's transcript to confirm the phrase or figure actually appears \
+there. Do not attribute Q2 quotes to Q1 or vice versa. If a dollar figure does not \
+appear in a quarter's transcript, do not fabricate it. \
+Do not drop a real tone shift to meet a count — consolidate only related \
 shifts. Keep each bullet to 2 sentences maximum.
 """
 
