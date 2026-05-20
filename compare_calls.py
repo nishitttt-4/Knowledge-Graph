@@ -1237,6 +1237,134 @@ maximum.
 # LLM call helper
 # ==================================================================
 
+_HEADLINE_METRICS_PROMPT = """You extract headline financial metrics for charting.
+
+From the provided 10-Q/10-K filing and earnings call transcripts, extract the
+following metrics for the current quarter and (if a prior-quarter transcript
+is provided) the prior quarter.
+
+Return ONLY raw JSON. No prose, no markdown, no code fences.
+
+Schema:
+{
+  "current_label": "Q_ FY____",
+  "prior_label":   "Q_ FY____" or null,
+  "current": {
+    "revenue_usd_m":        number or null,
+    "net_income_usd_m":     number or null,
+    "eps_diluted_usd":      number or null,
+    "operating_margin_pct": number or null
+  },
+  "prior": { ... same shape ... } or null
+}
+
+Rules:
+- Revenue and net income in MILLIONS of USD (e.g. 81797, not "$81.8B").
+- EPS in USD per share (e.g. 1.65). Operating margin in percent (e.g. 30.1).
+- If a value is not disclosed for a period, use null. Do not fabricate.
+- Use the EXACT period labels from the PERIOD REFERENCE block.
+- Output JSON only.
+"""
+
+
+def _extract_headline_metrics(user_content, model, provider):
+    """Run a small focused LLM call to extract headline metrics as a dict.
+
+    Returns None on any failure so the caller can skip chart generation
+    rather than blocking the whole report.
+    """
+    try:
+        import json
+        client = get_client(provider)
+        resp = client.chat.completions.create(
+            model=model,
+            temperature=0.0,
+            messages=[
+                {"role": "system", "content": _HEADLINE_METRICS_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        # Strip code fences if the model added them despite instructions
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+        return json.loads(raw)
+    except Exception as e:
+        print(f"  [chart] metric extraction failed: {e}")
+        return None
+
+
+def _generate_headline_chart(metrics, company, output_path):
+    """Render a grouped bar chart of headline metrics to PNG.
+
+    Returns the output path on success, or None if matplotlib is missing,
+    metrics are empty, or rendering fails.
+    """
+    if not metrics or not metrics.get("current"):
+        return None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print(f"  [chart] matplotlib unavailable: {e}")
+        return None
+
+    cur = metrics.get("current") or {}
+    prior = metrics.get("prior") or {}
+    cur_label = metrics.get("current_label") or "Current"
+    prior_label = metrics.get("prior_label") or "Prior"
+
+    panel_specs = [
+        ("Revenue ($M)",     "revenue_usd_m"),
+        ("Net Income ($M)",  "net_income_usd_m"),
+        ("Diluted EPS ($)",  "eps_diluted_usd"),
+        ("Op. Margin (%)",   "operating_margin_pct"),
+    ]
+    panels = [(t, k) for t, k in panel_specs if cur.get(k) is not None]
+    if not panels:
+        return None
+
+    try:
+        fig, axes = plt.subplots(1, len(panels), figsize=(3.0 * len(panels), 3.4))
+        if len(panels) == 1:
+            axes = [axes]
+
+        for ax, (title, key) in zip(axes, panels):
+            c = cur.get(key)
+            p = prior.get(key) if prior else None
+            if p is not None:
+                labels = [prior_label, cur_label]
+                values = [p, c]
+                colors = ["#7F9CC0", "#1F3864"]
+            else:
+                labels = [cur_label]
+                values = [c]
+                colors = ["#1F3864"]
+            bars = ax.bar(labels, values, color=colors, width=0.55)
+            ax.set_title(title, fontsize=10, color="#1F3864", weight="bold")
+            ax.tick_params(axis="x", labelsize=8)
+            ax.tick_params(axis="y", labelsize=8)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            for b, v in zip(bars, values):
+                if v is None:
+                    continue
+                label = f"{v:,.1f}" if isinstance(v, float) else f"{v:,}"
+                ax.text(b.get_x() + b.get_width() / 2, b.get_height(),
+                        label, ha="center", va="bottom", fontsize=8)
+
+        fig.suptitle(f"{company} — Headline Metrics Snapshot",
+                     fontsize=12, color="#1F3864", weight="bold")
+        fig.tight_layout(rect=[0, 0, 1, 0.93])
+        fig.savefig(output_path, dpi=140, bbox_inches="tight")
+        plt.close(fig)
+        return output_path
+    except Exception as e:
+        print(f"  [chart] rendering failed: {e}")
+        return None
+
+
 def _call_llm(system, user_content, model, provider, canonical_names=None):
     """Make a single LLM call and return the response text."""
     client = get_client(provider)
@@ -1517,10 +1645,25 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
         f"# Quarter Ending {tenq['quarterEndHuman']} "
         f"{filing_label} vs. Earnings Call Analysis"
     )
+
+    # Headline-metrics chart — renders a bar chart of revenue / net income /
+    # EPS / op-margin (current vs prior) and embeds it at the top of the
+    # report. Failure is non-fatal: if extraction or matplotlib fails we
+    # simply skip the chart.
+    chart_md = ""
+    if not condensed:
+        print("  Headline metrics chart ...")
+        safe_company = re.sub(r"[^a-zA-Z0-9]", "_",
+                              tenq.get("company") or "Company").strip("_")
+        chart_path = os.path.join(ROOT_DIR, f"chart_headline_{safe_company}.png")
+        metrics = _extract_headline_metrics(user_content, model, provider)
+        if _generate_headline_chart(metrics, tenq.get("company") or "", chart_path):
+            chart_md = f"![Headline Metrics Snapshot]({chart_path})\n\n"
+
     if condensed:
         report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
     else:
-        report = f"{headline}\n\n{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
+        report = f"{headline}\n\n{chart_md}{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
 
     # Validate period labels against input metadata
     valid_periods = [
@@ -1872,6 +2015,19 @@ def md_to_docx(md_sections, docx_path, company):
                 _add_table(tbl_lines)
                 continue
 
+            # Inline image: ![alt](path) on its own line — embed centered.
+            img_match = re.match(r'^\s*!\[[^\]]*\]\(([^)]+)\)\s*$', line)
+            if img_match:
+                img_path = img_match.group(1)
+                if os.path.exists(img_path):
+                    try:
+                        doc.add_picture(img_path, width=Inches(6.0))
+                        doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    except Exception as e:
+                        print(f"  [docx] could not embed {img_path}: {e}")
+                i += 1
+                continue
+
             # Handle bullets: both "- " and "* " (with any number of spaces)
             bullet_match = re.match(r'^(\*|-)\s+', line)
             if bullet_match:
@@ -2076,6 +2232,19 @@ def md_to_html(md_text):
                 tbl_lines.append(lines[i].strip())
                 i += 1
             out.append(_table_to_html(tbl_lines))
+            continue
+
+        # Inline image: ![alt](src)
+        img_match = re.match(r'^!\[([^\]]*)\]\(([^)]+)\)\s*$', stripped)
+        if img_match:
+            _close_ul()
+            alt = img_match.group(1)
+            src = img_match.group(2)
+            out.append(
+                f'  <p><img src="{src}" alt="{alt}" '
+                f'style="max-width:100%;height:auto"/></p>'
+            )
+            i += 1
             continue
 
         # Bullet: - text
