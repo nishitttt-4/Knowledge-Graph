@@ -8,6 +8,7 @@ comes from environment variables (set in Lambda configuration).
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 from difflib import SequenceMatcher
@@ -1695,55 +1696,80 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
         p3_g2 = p3_g2.replace("SOFT WORD TARGET: 500-650 words total.", condense_note)
         p3_g3 = p3_g3.replace("SOFT WORD TARGET: 500-650 words total.", condense_note)
 
-    # Sectioned calls
+    # Sectioned calls — run all LLM calls in parallel for speed
+    print("  Running all sections in parallel ...")
+    futures = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        if not condensed:
+            futures["s0"] = pool.submit(
+                _call_llm, p3_exec, user_content, model, provider, canonical_names
+            )
+        futures["s1"] = pool.submit(
+            _call_llm, p3_g1, user_content, model, provider, canonical_names
+        )
+        futures["s2"] = pool.submit(
+            _call_llm, p3_g2, user_content, model, provider, canonical_names
+        )
+        futures["s3"] = pool.submit(
+            _call_llm, p3_g3, user_content, model, provider, canonical_names
+        )
+        if not condensed:
+            futures["metrics"] = pool.submit(
+                _extract_headline_metrics, user_content, model, provider
+            )
+            futures["breakdown"] = pool.submit(
+                _extract_revenue_breakdown, user_content, model, provider
+            )
+
+        for name, fut in futures.items():
+            try:
+                fut.result()
+                print(f"    {name} done")
+            except Exception as e:
+                print(f"    {name} failed: {e}")
+
     if not condensed:
-        print("  Executive Summary ...")
-        s0 = _call_llm(p3_exec, user_content, model, provider, canonical_names)
-    print("  Section 1/3: Highlights + Changes in Tone ...")
-    s1 = _call_llm(p3_g1, user_content, model, provider, canonical_names)
-    print("  Section 2/3: Management + Analysts + Common ...")
-    s2 = _call_llm(p3_g2, user_content, model, provider, canonical_names)
-    print("  Section 3/3: Comparison Table + Investor Insights ...")
-    s3 = _call_llm(p3_g3, user_content, model, provider, canonical_names)
+        s0 = futures["s0"].result()
+    s1 = futures["s1"].result()
+    s2 = futures["s2"].result()
+    s3 = futures["s3"].result()
 
     headline = (
         f"# Quarter Ending {tenq['quarterEndHuman']} "
         f"{filing_label} vs. Earnings Call Analysis"
     )
 
-    # Headline-metrics chart — renders a bar chart of revenue / net income /
-    # EPS / op-margin (current vs prior) and embeds it at the top of the
-    # report. Failure is non-fatal: if extraction or matplotlib fails we
-    # simply skip the chart.
     chart_md = ""
     if not condensed:
-        print("  Headline metrics chart ...")
         safe_company = re.sub(r"[^a-zA-Z0-9]", "_",
                               tenq.get("company") or "Company").strip("_")
         chart_path = os.path.join(DOWNLOADS_DIR, f"chart_headline_{safe_company}.png")
-        metrics = _extract_headline_metrics(user_content, model, provider)
-        if _generate_headline_chart(metrics, tenq.get("company") or "", chart_path):
-            chart_md = f"![Headline Metrics Snapshot]({chart_path})\n\n"
+        try:
+            metrics = futures["metrics"].result()
+            if _generate_headline_chart(metrics, tenq.get("company") or "", chart_path):
+                chart_md = f"![Headline Metrics Snapshot]({chart_path})\n\n"
+        except Exception:
+            pass
 
-        # Revenue-breakdown chart — placed FIRST in the report, before the
-        # headline-metrics chart. Failure is non-fatal.
-        print("  Revenue breakdown chart ...")
         rev_chart_path = os.path.join(
             DOWNLOADS_DIR, f"chart_revenue_breakdown_{safe_company}.png"
         )
-        breakdown = _extract_revenue_breakdown(user_content, model, provider)
-        if _generate_revenue_breakdown_chart(
-            breakdown, tenq.get("company") or "", rev_chart_path
-        ):
-            chart_md = (
-                f"![Revenue Breakdown by Segment]({rev_chart_path})\n\n"
-                + chart_md
-            )
+        try:
+            breakdown = futures["breakdown"].result()
+            if _generate_revenue_breakdown_chart(
+                breakdown, tenq.get("company") or "", rev_chart_path
+            ):
+                chart_md = (
+                    f"![Revenue Breakdown by Segment]({rev_chart_path})\n\n"
+                    + chart_md
+                )
+        except Exception:
+            pass
 
     if condensed:
         report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
     else:
-        report = f"{headline}\n\n{chart_md}{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
+        report = f"{headline}\n\n{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
 
     valid_periods = [
         (tenq["periodOfReport"], tenq["fiscalQuarter"], tenq["fiscalYear"]),
@@ -1813,12 +1839,13 @@ def generate_point4(current_tx_form_id, prior_tx_form_id,
     )
     print(f"  Canonical speakers: {len(canonical_names)} names extracted")
 
-    print("  Section 1/3: Highlights + Changes in Tone ...")
-    s1 = _call_llm(_P4_GROUP1.format(**fmt), user_content, model, provider, canonical_names)
-    print("  Section 2/3: Analysts' Focus + Common + Evolution ...")
-    s2 = _call_llm(_P4_GROUP2.format(**fmt), user_content, model, provider, canonical_names)
-    print("  Section 3/3: Comparison Table + Investor Insights ...")
-    s3 = _call_llm(_P4_GROUP3.format(**fmt), user_content, model, provider, canonical_names)
+    print("  Running all Point 4 sections in parallel ...")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f1 = pool.submit(_call_llm, _P4_GROUP1.format(**fmt), user_content, model, provider, canonical_names)
+        f2 = pool.submit(_call_llm, _P4_GROUP2.format(**fmt), user_content, model, provider, canonical_names)
+        f3 = pool.submit(_call_llm, _P4_GROUP3.format(**fmt), user_content, model, provider, canonical_names)
+    s1, s2, s3 = f1.result(), f2.result(), f3.result()
+    print("  All Point 4 sections done")
 
     headline = (
         f"# Comparative Analysis: Quarter Ending {prior_tx['quarterEndHuman']} "
@@ -1871,12 +1898,13 @@ def generate_point6(current_tx_form_id,
     )
     print(f"  Canonical speakers: {len(canonical_names)} names extracted")
 
-    print("  Section 1/3: Highlights + Key Takeaways ...")
-    s1 = _call_llm(_P6_GROUP1, user_content, model, provider, canonical_names)
-    print("  Section 2/3: Management Decisions + Analyst Focus ...")
-    s2 = _call_llm(_P6_GROUP2, user_content, model, provider, canonical_names)
-    print("  Section 3/3: Downside Risks + Investor Insights ...")
-    s3 = _call_llm(_P6_GROUP3, user_content, model, provider, canonical_names)
+    print("  Running all Point 6 sections in parallel ...")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f1 = pool.submit(_call_llm, _P6_GROUP1, user_content, model, provider, canonical_names)
+        f2 = pool.submit(_call_llm, _P6_GROUP2, user_content, model, provider, canonical_names)
+        f3 = pool.submit(_call_llm, _P6_GROUP3, user_content, model, provider, canonical_names)
+    s1, s2, s3 = f1.result(), f2.result(), f3.result()
+    print("  All Point 6 sections done")
 
     headline = f"# Quarter Ending {current_tx['quarterEndHuman']} Call Insights"
     report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
