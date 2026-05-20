@@ -15,8 +15,12 @@ import json
 import sys
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
+from dotenv import load_dotenv
 import boto3
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 from botocore.config import Config
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))

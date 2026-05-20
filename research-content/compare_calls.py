@@ -10,6 +10,8 @@ import re
 import sys
 from datetime import datetime
 
+from difflib import SequenceMatcher
+
 from docx import Document
 from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -30,6 +32,177 @@ DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY")
 DOWNLOADS_DIR = "/tmp"
 
 driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USERNAME, NEO4J_PASSWORD))
+
+# ---------------------------------------------------------------------------
+# Known financial firm names — maps common STT corruptions → correct name.
+# Keys are lowercased for case-insensitive matching.
+# ---------------------------------------------------------------------------
+KNOWN_FIRMS = {
+    # Banks & brokerages
+    "dosha bank": "Deutsche Bank",
+    "deutsche bank": "Deutsche Bank",
+    "mizzou": "Mizuho",
+    "mizzuho": "Mizuho",
+    "mizzo": "Mizuho",
+    "mizuho": "Mizuho",
+    "rosenblas securities": "Rosenblatt Securities",
+    "rosenblas": "Rosenblatt Securities",
+    "rosenblat securities": "Rosenblatt Securities",
+    "rosenblat": "Rosenblatt Securities",
+    "rosenblatt": "Rosenblatt Securities",
+    "milius research": "Melius Research",
+    "milius": "Melius Research",
+    "melius": "Melius Research",
+    "melius research": "Melius Research",
+    "olympic global": "Alembic Global",
+    "olympic global advisors": "Alembic Global Advisors",
+    "alembic global": "Alembic Global Advisors",
+    "areth research": "Arete Research",
+    "areth": "Arete Research",
+    "arete": "Arete Research",
+    "arete research": "Arete Research",
+    "uvf": "UBS",
+    "wolf research": "Wolfe Research",
+    "wolfe research": "Wolfe Research",
+    "craig hallam": "Craig-Hallum",
+    "craig hallum": "Craig-Hallum",
+    "craig-hallum": "Craig-Hallum",
+    "td cowan": "TD Cowen",
+    "td cowen": "TD Cowen",
+    "mellius research": "Melius Research",
+    "mellius": "Melius Research",
+    "j.p. morgan": "J.P. Morgan",
+    "jp morgan": "J.P. Morgan",
+    "jpmorgan": "J.P. Morgan",
+    "bofa": "Bank of America",
+    "bofa securities": "Bank of America",
+    "bmo": "BMO Capital Markets",
+    "rbc": "RBC Capital Markets",
+    "rbc capital": "RBC Capital Markets",
+    "rbc capital markets": "RBC Capital Markets",
+    "bernstein": "Bernstein",
+    "bernstein research": "Bernstein",
+    "barclays": "Barclays",
+    "compass point": "CompassPoint",
+    "compasspoint": "CompassPoint",
+    "kbw": "KBW",
+    "truist": "Truist Securities",
+    "truist securities": "Truist Securities",
+    "piper sandler": "Piper Sandler",
+    "piper": "Piper Sandler",
+    "cantor fitzgerald": "Cantor Fitzgerald",
+    "cantor": "Cantor Fitzgerald",
+    "goldman sachs": "Goldman Sachs",
+    "goldman": "Goldman Sachs",
+    "morgan stanley": "Morgan Stanley",
+    "wells fargo": "Wells Fargo",
+    "citi": "Citi",
+    "citigroup": "Citi",
+    "jefferies": "Jefferies",
+    "needham": "Needham",
+    "needham & co": "Needham",
+    "stifel": "Stifel",
+    "evercore": "Evercore ISI",
+    "evercore isi": "Evercore ISI",
+    "william blair": "William Blair",
+    "oppenheimer": "Oppenheimer",
+    "canaccord": "Canaccord Genuity",
+    "canaccord genuity": "Canaccord Genuity",
+    "northland": "Northland Securities",
+    "northland securities": "Northland Securities",
+    "northland capital": "Northland Capital Markets",
+    "northland capital markets": "Northland Capital Markets",
+    "lake street": "Lake Street Capital Markets",
+    "lake street capital": "Lake Street Capital Markets",
+    "lake street capital markets": "Lake Street Capital Markets",
+    "susquehanna": "Susquehanna",
+    "bnp paribas": "BNP Paribas",
+    "roth capital": "Roth Capital",
+    "roth": "Roth Capital",
+    "b. riley": "B. Riley",
+    "freedom capital": "Freedom Capital Markets",
+    "freedom capital markets": "Freedom Capital Markets",
+}
+
+# ---------------------------------------------------------------------------
+# Known analyst / executive names — maps common STT corruptions → correct name.
+# Keys are lowercased for case-insensitive matching.
+# ---------------------------------------------------------------------------
+KNOWN_ANALYSTS = {
+    # Visa / J.P. Morgan
+    "tianjin wang": "Tien-tsin Huang",
+    "tianjun wang": "Tien-tsin Huang",
+    "tianjin huang": "Tien-tsin Huang",
+    "tien-tsin wang": "Tien-tsin Huang",
+    # Lam Research
+    "vivek ira": "Vivek Arya",
+    "vivek aria": "Vivek Arya",
+    # Microsoft / UBS
+    "carl kirsten": "Karl Keirstead",
+    "carl kierstedt": "Karl Keirstead",
+    "carl keirstead": "Karl Keirstead",
+    # Woodward / Jefferies
+    "sheila kiaglu": "Sheila Kahyaoglu",
+    "sheila kayoglu": "Sheila Kahyaoglu",
+    "sheila kahyoglu": "Sheila Kahyaoglu",
+    # Lam Research CFO
+    "doug bittinger": "Doug Bettinger",
+    "doug bettenger": "Doug Bettinger",
+    # Apple / Evercore
+    "amit daryani": "Amit Daryanani",
+    "amit darianani": "Amit Daryanani",
+    # Apple / Melius
+    "ben reitze": "Ben Reitzes",
+    "ben reitzes": "Ben Reitzes",
+    # Woodward
+    "gavin persons": "Gavin Parsons",
+    "pete skibiski": "Pete Skibitsky",
+    "pete skibitski": "Pete Skibitsky",
+    "noah poppenock": "Noah Poponak",
+    "noah poppenrock": "Noah Poponak",
+    # Fabrinet / Needham
+    "ryan contz": "Ryan Koontz",
+    "ryan coons": "Ryan Koontz",
+    # Woodward CFO
+    "bill lacey": "Bill Lacey",
+    # Applied Digital CFO
+    "saidal momand": "Seidel Momand",
+}
+
+# Build a regex pattern for firm name correction (longest match first)
+_FIRM_PATTERN = re.compile(
+    r'\b(' + '|'.join(
+        re.escape(k) for k in sorted(KNOWN_FIRMS.keys(), key=len, reverse=True)
+    ) + r')(?:\b|(?=[\s,.\)\]]))',
+    re.IGNORECASE,
+)
+
+# Build a regex pattern for analyst name correction (longest match first)
+_ANALYST_PATTERN = re.compile(
+    r'\b(' + '|'.join(
+        re.escape(k) for k in sorted(KNOWN_ANALYSTS.keys(), key=len, reverse=True)
+    ) + r')\b',
+    re.IGNORECASE,
+)
+
+
+def _fix_firm_names(text):
+    """Replace corrupted financial firm names with canonical spellings."""
+    def _replace_firm(m):
+        return KNOWN_FIRMS.get(m.group(0).lower(), m.group(0))
+    text = _FIRM_PATTERN.sub(_replace_firm, text)
+    # Fix doubled suffixes caused by bare key expanding to "X Securities" when
+    # "Securities" already followed (e.g. "Rosenblatt Securities Securities")
+    text = re.sub(r'(Securities|Markets|Capital|Research|Partners)\s+\1', r'\1', text)
+    return text
+
+
+def _fix_analyst_names(text):
+    """Replace corrupted analyst/executive names with canonical spellings."""
+    def _replace_analyst(m):
+        return KNOWN_ANALYSTS.get(m.group(0).lower(), m.group(0))
+    return _ANALYST_PATTERN.sub(_replace_analyst, text)
+
 
 # LLM provider configs
 PROVIDERS = {
@@ -58,6 +231,25 @@ def fmt_date(iso):
     if not iso:
         return "N/A"
     return datetime.strptime(iso, "%Y-%m-%d").strftime("%B %-d, %Y")
+
+
+def _infer_fiscal_year(quarter_end_date, fiscal_quarter):
+    """Infer the correct fiscal year from quarter-end date and quarter number.
+
+    FY-end ≈ quarter-end + (4 - quarter_number) * 3 months.
+    FY year = the calendar year of that FY-end.
+    """
+    if not quarter_end_date or not fiscal_quarter:
+        return None
+    try:
+        q_num = int(fiscal_quarter[1])
+        dt = datetime.strptime(quarter_end_date, "%Y-%m-%d")
+        remaining_months = (4 - q_num) * 3
+        fy_end_month = dt.month + remaining_months
+        fy_end_year = dt.year + (fy_end_month - 1) // 12
+        return fy_end_year
+    except (ValueError, IndexError):
+        return None
 
 
 def _resolve_quarter_end(company_name, fy, fq, fallback_period):
@@ -280,11 +472,14 @@ def load_10q(form_id):
             text_parts.append(f"#### {sub_title}")
             text_parts.append("\n".join(parts))
 
+    correct_fy = _infer_fiscal_year(meta["period"], meta["fq"])
+    fy = correct_fy if correct_fy is not None else meta["fy"]
+
     return {
         "formId": form_id,
         "formType": meta["formType"],
         "company": meta["names"][0],
-        "fiscalYear": meta["fy"],
+        "fiscalYear": fy,
         "fiscalQuarter": meta["fq"],
         "periodOfReport": meta["period"],
         "quarterEndHuman": fmt_date(meta["period"]),
@@ -361,6 +556,13 @@ def load_transcript(form_id):
     company_name = meta["names"][0] if meta["names"] else None
     quarter_end = _resolve_quarter_end(company_name, fy, fq, meta["period"])
 
+    # Infer the correct fiscal year from the CALL DATE (meta["period"]),
+    # not the resolved quarter_end. The call date is always ~1 month after
+    # quarter end and comes directly from transcript metadata, so it's reliable.
+    correct_fy = _infer_fiscal_year(meta["period"], fq)
+    if correct_fy is not None:
+        fy = correct_fy
+
     return {
         "formId": form_id,
         "company": meta["names"][0],
@@ -371,6 +573,199 @@ def load_transcript(form_id):
         "prepared_text": prepared_text,
         "qa_text": "\n\n".join(qa_text_parts),
     }
+
+
+# ==================================================================
+# Speaker name extraction for name-accuracy enforcement
+# ==================================================================
+
+def _extract_speaker_names(*form_ids):
+    """Extract canonical speaker names from transcript subsection titles
+    AND operator introduction lines in the transcript text."""
+    executives = []
+    analysts = []
+    other_speakers = []
+    analyst_firms = {}
+    seen_names = set()
+
+    for form_id in form_ids:
+        if not form_id:
+            continue
+        with driver.session(database=NEO4J_DATABASE) as s:
+            subs = s.run(
+                """
+                MATCH (f:Form {formId: $fid})-[:HAS_SECTION]->(sec:Section)
+                      -[:HAS_SUBSECTION]->(ss:SubSection)
+                RETURN sec.item AS section, ss.title AS title
+                ORDER BY sec.item, ss.slug
+                """,
+                fid=form_id,
+            ).data()
+
+            chunks = s.run(
+                """
+                MATCH (f:Form {formId: $fid})-[:HAS_SECTION]->(sec:Section)
+                      -[:HAS_SUBSECTION]->(ss:SubSection)-[:HAS_CHUNK]->(c:Chunk)
+                RETURN c.text AS text
+                """,
+                fid=form_id,
+            ).data()
+
+        for row in subs:
+            title = row["title"]
+            if " - " not in title:
+                continue
+            parts = title.split(" - ", 1)
+            role_part = parts[0].strip()
+            name = parts[1].strip()
+
+            if name.lower() in ("operator", "unknown analyst", "unknown"):
+                continue
+
+            name_key = name.lower()
+            if name_key in seen_names:
+                continue
+            seen_names.add(name_key)
+
+            if role_part.startswith("CEO"):
+                executives.append(("CEO", name))
+            elif role_part.startswith("CFO"):
+                executives.append(("CFO", name))
+            elif role_part.startswith("COO"):
+                executives.append(("COO", name))
+            elif role_part.startswith("IR"):
+                executives.append(("IR", name))
+            elif role_part.startswith("QA"):
+                analysts.append((role_part, name))
+            elif role_part.startswith("Speaker Remarks"):
+                if row["section"] == "qa":
+                    analysts.append(("Analyst", name))
+                else:
+                    other_speakers.append(("Speaker", name))
+
+        full_text = " ".join(c["text"] for c in chunks)
+        _parse_operator_intros(full_text, seen_names, analysts, analyst_firms)
+
+    all_names = [n for _, n in executives + analysts + other_speakers]
+    return {
+        "executives": executives,
+        "analysts": analysts,
+        "other": other_speakers,
+        "analyst_firms": analyst_firms,
+        "all_names": all_names,
+    }
+
+
+def _parse_operator_intros(text, seen_names, analysts, analyst_firms):
+    """Parse operator introduction lines to extract analyst names and firms."""
+    pattern = re.compile(
+        r'([A-Z][a-zA-Z\'\-]+(?:\s+[A-Z][a-zA-Z\'\-]+)+)'
+        r'\s+(?:from|with|calling from)\s+'
+        r'([A-Z][a-zA-Z\s&\.\'\-]+?)'
+        r'\.?\s*(?:Please|Your|please)',
+    )
+    for m in pattern.finditer(text):
+        name = m.group(1).strip()
+        firm = m.group(2).strip().rstrip(".")
+
+        if name.lower() in ("please go", "your line"):
+            continue
+
+        name_key = name.lower()
+        if name_key not in analyst_firms:
+            analyst_firms[name] = firm
+
+        if name_key in seen_names:
+            continue
+        seen_names.add(name_key)
+        analysts.append(("Analyst", name))
+
+
+def _format_speaker_roster(speaker_info):
+    """Format extracted speaker names into a prompt block."""
+    lines = [
+        "CANONICAL SPEAKER NAMES (use these exact spellings — do NOT alter):"
+    ]
+    analyst_firms = speaker_info.get("analyst_firms", {})
+    if speaker_info["executives"]:
+        lines.append("  Management:")
+        for role, name in speaker_info["executives"]:
+            lines.append(f"    - {role}: {name}")
+    if speaker_info["analysts"]:
+        lines.append("  Analysts (in order of appearance):")
+        for _, name in speaker_info["analysts"]:
+            firm = analyst_firms.get(name, "")
+            if firm:
+                lines.append(f"    - {name}, {firm}")
+            else:
+                lines.append(f"    - {name}")
+    if speaker_info["other"]:
+        lines.append("  Other Speakers:")
+        for _, name in speaker_info["other"]:
+            lines.append(f"    - {name}")
+    return "\n".join(lines)
+
+
+def _name_similarity(a, b):
+    """Adaptive similarity threshold: longer names need lower ratio to match."""
+    ratio = SequenceMatcher(None, a.lower(), b.lower()).ratio()
+    max_len = max(len(a), len(b))
+    threshold = 0.7 if max_len <= 4 else (0.6 if max_len <= 7 else 0.5)
+    return ratio >= threshold
+
+
+def _fix_speaker_names(text, canonical_names):
+    """Post-processing: fix misspelled speaker names in LLM output.
+
+    Handles three patterns:
+      1. Exact last name, fuzzy first name
+      2. Exact first name, fuzzy last name
+      3. Both first and last name fuzzy (full-name match)
+    """
+    if not canonical_names:
+        return text
+
+    for canonical in canonical_names:
+        c_parts = canonical.split()
+        if len(c_parts) < 2:
+            continue
+
+        first, last = c_parts[0], c_parts[-1]
+
+        # Pattern 1: exact last name, fuzzy first name
+        pattern = re.compile(
+            r'\b([A-Z][a-zA-Z\'\-]+)\s+(' + re.escape(last) + r')\b'
+        )
+        for m in pattern.finditer(text):
+            found_first = m.group(1)
+            if found_first != first and _name_similarity(found_first, first):
+                text = text.replace(m.group(0), canonical)
+
+        # Pattern 2: exact first name, fuzzy last name
+        pattern2 = re.compile(
+            r'\b(' + re.escape(first) + r')\s+([A-Z][a-zA-Z\'\-]+)\b'
+        )
+        for m in pattern2.finditer(text):
+            found_last = m.group(2)
+            if found_last != last and _name_similarity(found_last, last):
+                text = text.replace(m.group(0), canonical)
+
+        # Pattern 3: both first AND last name fuzzy
+        name_pattern = re.compile(r'\b([A-Z][a-zA-Z\'\-]+(?:\s+[A-Z][a-zA-Z\'\-]+)+)\b')
+        for m in name_pattern.finditer(text):
+            found = m.group(0)
+            if found == canonical:
+                continue
+            found_parts = found.split()
+            if len(found_parts) != len(c_parts):
+                continue
+            f_first, f_last = found_parts[0], found_parts[-1]
+            if (f_first != first and f_last != last
+                    and _name_similarity(f_first, first)
+                    and _name_similarity(f_last, last)):
+                text = text.replace(found, canonical)
+
+    return text
 
 
 # ==================================================================
@@ -451,6 +846,18 @@ mention. If an analyst name appears with inconsistent spellings across the sourc
 documents, use the most common spelling and cross-check against the firm attribution.
 - Attribute management commentary to speaker and title on first mention (CEO, CFO, \
 COO) rather than floating unattributed opinions.
+
+PROPER NAME ACCURACY — ZERO TOLERANCE:
+- A list of CANONICAL SPEAKER NAMES is provided at the top of the source documents. \
+You MUST use the EXACT spelling from that list for every executive, analyst, and \
+speaker name. Do not alter, abbreviate, or re-spell any name.
+- If a name appears in the transcript text with a different spelling than the \
+canonical list, use the canonical list spelling — it is authoritative.
+- Never fabricate analyst or executive names. If you cannot identify who said \
+something, attribute it to "a management representative" or "an analyst" rather \
+than guessing a name.
+- For firm names, region names, product names, and legislation names, copy the \
+exact spelling from the source documents. Do not paraphrase proper nouns.
 """
 
 
@@ -556,11 +963,19 @@ SOFT WORD TARGET: 500-650 words total.
 
 ## Comparison of Management Focus vs Analyst Focus
 
-Produce a MARKDOWN PIPE TABLE (every row starts and ends with |) with columns: \
+You MUST produce a MARKDOWN PIPE TABLE. This is MANDATORY — do NOT substitute prose paragraphs. \
+Every row starts and ends with |. Columns: \
 Topic | Management Focus ({filing_label}) | Analyst Focus (Call) | Gap or Alignment. \
-Include a header row and a separator row (|---|---|---|---|). 6-8 data rows. Cell text \
-concise (under 25 words per cell) but must include the quantified anchor on each side. \
-Follow with a 3-4 sentence explanation of the two most material gaps.
+Include a header row and a separator row. 6-8 data rows. Cell text \
+concise (under 25 words per cell) but must include the quantified anchor on each side.
+
+EXACT FORMAT (follow this structure):
+
+| Topic | Management Focus ({filing_label}) | Analyst Focus (Call) | Gap or Alignment |
+|---|---|---|---|
+| Revenue | $X.XB disclosed in filing | Pressed on +X% growth sustainability | Aligned on magnitude |
+
+After the table, provide a 3-4 sentence explanation of the two most material gaps.
 
 ## Investor Insights
 
@@ -577,7 +992,8 @@ Keep each bullet to 2 sentences maximum.
 
 _P4_GROUP1 = _BST_FOUNDATION + _ANCHOR_RULE + """
 You are generating ONLY the following sections of a Comparative Call Analysis report. \
-Do not produce a headline or any other sections. \
+The prior quarter is {prior_q} FY{prior_fy} and the current quarter is {current_q} \
+FY{current_fy}. Do not produce a headline or any other sections. \
 SOFT WORD TARGET: 500-650 words total.
 
 ## Highlights
@@ -635,14 +1051,20 @@ SOFT WORD TARGET: 500-650 words total.
 
 ## The Two Calls Compared
 
-Produce a MARKDOWN PIPE TABLE (every row starts and ends with |) with columns: \
+You MUST produce a MARKDOWN PIPE TABLE. This is MANDATORY — do NOT substitute prose paragraphs. \
+Every row starts and ends with |. Columns: \
 Topic | {prior_q} FY{prior_fy} | {current_q} FY{current_fy} | Change. \
-CRITICAL: Label each quarter column with its full quarter AND fiscal year (e.g. \
-"Q1 FY2025", "Q1 FY2026"). Never use generic labels like "Q1 Attention" for both. \
-Include a header row and a separator row (|---|---|---|---|). 6-8 data rows. \
+Include a header row and a separator row. 6-8 data rows. \
 Cell text under 20 words but must include the numeric anchor on each side. \
-The "Change" column should concisely state the direction and significance of the shift. \
-Follow with a 3-4 sentence explanation of the most material attention shifts.
+The "Change" column concisely states direction and significance.
+
+EXACT FORMAT (follow this structure):
+
+| Topic | {prior_q} FY{prior_fy} | {current_q} FY{current_fy} | Change |
+|---|---|---|---|
+| Revenue | $X.XB, +X% YoY | $X.XB, +X% YoY | +Xpp acceleration |
+
+After the table, provide a 3-4 sentence explanation of the most material attention shifts.
 
 ## Investor Insights
 
@@ -755,7 +1177,7 @@ maximum.
 # LLM call helper
 # ==================================================================
 
-def _call_llm(system, user_content, model, provider):
+def _call_llm(system, user_content, model, provider, canonical_names=None):
     """Make a single LLM call and return the response text."""
     client = get_client(provider)
     resp = client.chat.completions.create(
@@ -770,7 +1192,73 @@ def _call_llm(system, user_content, model, provider):
     result = _strip_long_quotes(result)
     result = _strip_placeholders(result)
     result = _strip_not_disclosed(result)
+    if canonical_names:
+        result = _fix_speaker_names(result, canonical_names)
+    result = _fix_firm_names(result)
+    result = _fix_analyst_names(result)
+    result = _verify_quotes(result, user_content)
     return result
+
+
+def _verify_quotes(text, source_text):
+    """Verify every quoted phrase against the source documents.
+
+    For each phrase enclosed in quotation marks, check whether it appears
+    verbatim in the source text (case-insensitive). If not found, strip
+    the quotation marks and treat as paraphrase.
+    """
+    source_norm = re.sub(r'\s+', ' ', source_text).lower()
+
+    def _check_and_strip(m):
+        quoted = m.group(1)
+        quoted_norm = re.sub(r'\s+', ' ', quoted).strip().lower()
+        if len(quoted_norm.split()) <= 2:
+            return m.group(0)
+        if quoted_norm in source_norm:
+            return m.group(0)
+        return quoted
+
+    text = re.sub(r'\u201c([^\u201d]+)\u201d', _check_and_strip, text)
+    text = re.sub(r'"([^"]+)"', _check_and_strip, text)
+    return text
+
+
+def _validate_period_labels(text, valid_periods):
+    """Validate and correct Q_/FY____ labels in LLM output.
+
+    valid_periods is a list of (quarter_end_date, fiscalQuarter, fiscalYear) tuples
+    from the input documents. The function checks every "Q_ FY____" pattern in the
+    output and corrects any that don't match a valid period.
+
+    IMPORTANT: YoY comparisons are common in financial reports (e.g. "Q2 FY2026 vs
+    Q2 FY2025"). We must accept prior-year labels as valid to avoid incorrectly
+    "correcting" them to the current year.
+    """
+    if not valid_periods:
+        return text
+
+    # Build set of valid (fq, fy) tuples — include BOTH the actual periods
+    # AND their prior-year counterparts (for YoY comparisons)
+    valid_set = set()
+    for _, fq, fy in valid_periods:
+        valid_set.add((fq, fy))
+        valid_set.add((fq, fy - 1))  # prior year same quarter (YoY)
+
+    pattern = re.compile(r'(Q[1-4])\s+FY(\d{4})')
+
+    def _check_label(m):
+        fq = m.group(1)
+        fy = int(m.group(2))
+        if (fq, fy) in valid_set:
+            return m.group(0)
+        for vfq, vfy in valid_set:
+            if vfq == fq and abs(vfy - fy) == 1:
+                return f"{vfq} FY{vfy}"
+        return m.group(0)
+
+    text = pattern.sub(_check_label, text)
+
+    return text
 
 
 def _strip_long_quotes(text, max_words=10):
@@ -867,8 +1355,36 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
 
     filing_label = tenq.get("formType") or "10-Q"
 
+    # Extract canonical speaker names from transcripts
+    tx_ids = [current_tx_form_id]
+    if prior_tx_form_id:
+        tx_ids.append(prior_tx_form_id)
+    speaker_info = _extract_speaker_names(*tx_ids)
+    speaker_roster = _fix_firm_names(_format_speaker_roster(speaker_info))
+    canonical_names = speaker_info["all_names"]
+
+    # Build period reference block so LLM uses correct fiscal labels
+    cur_fy = tenq['fiscalYear']
+    period_ref_lines = [
+        "=== PERIOD REFERENCE — USE THESE EXACT LABELS ===",
+        f"Current quarter: {tenq['fiscalQuarter']} FY{cur_fy} (Quarter ending {tenq['quarterEndHuman']})",
+    ]
+    if prior_tx:
+        period_ref_lines.append(
+            f"Prior quarter: {prior_tx['fiscalQuarter']} FY{prior_tx['fiscalYear']} (Quarter ending {prior_tx['quarterEndHuman']})"
+        )
+    period_ref_lines.append(
+        f"Prior-year same quarter: {tenq['fiscalQuarter']} FY{cur_fy - 1} (for YoY comparisons)"
+    )
+    period_ref_lines.append(
+        "Do NOT derive fiscal year from calendar year. Use ONLY the labels above."
+    )
+    period_ref = "\n".join(period_ref_lines)
+
     # Build user content (same for all calls)
     parts = [
+        f"=== {speaker_roster} ===\n\n",
+        f"{period_ref}\n\n",
         f"=== DOCUMENT A: {filing_label} FILING ===\n"
         f"Company: {tenq['company']}  |  {tenq['fiscalQuarter']} FY{tenq['fiscalYear']}  "
         f"|  Quarter Ending: {tenq['quarterEndHuman']}\n\n"
@@ -894,6 +1410,7 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
         f"Context size: {len(user_content):,} chars "
         f"(~{len(user_content) // 4:,} tokens est.)"
     )
+    print(f"  Canonical speakers: {len(canonical_names)} names extracted")
 
     # Tell the prompt what kind of filing it's analyzing so the LLM labels
     # management-vs-filing comparisons correctly.
@@ -916,13 +1433,13 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
     # Sectioned calls
     if not condensed:
         print("  Executive Summary ...")
-        s0 = _call_llm(p3_exec, user_content, model, provider)
+        s0 = _call_llm(p3_exec, user_content, model, provider, canonical_names)
     print("  Section 1/3: Highlights + Changes in Tone ...")
-    s1 = _call_llm(p3_g1, user_content, model, provider)
+    s1 = _call_llm(p3_g1, user_content, model, provider, canonical_names)
     print("  Section 2/3: Management + Analysts + Common ...")
-    s2 = _call_llm(p3_g2, user_content, model, provider)
+    s2 = _call_llm(p3_g2, user_content, model, provider, canonical_names)
     print("  Section 3/3: Comparison Table + Investor Insights ...")
-    s3 = _call_llm(p3_g3, user_content, model, provider)
+    s3 = _call_llm(p3_g3, user_content, model, provider, canonical_names)
 
     headline = (
         f"# Quarter Ending {tenq['quarterEndHuman']} "
@@ -932,6 +1449,17 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
         report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
     else:
         report = f"{headline}\n\n{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
+
+    valid_periods = [
+        (tenq["periodOfReport"], tenq["fiscalQuarter"], tenq["fiscalYear"]),
+        (current_tx["periodOfReport"], current_tx["fiscalQuarter"], current_tx["fiscalYear"]),
+    ]
+    if prior_tx:
+        valid_periods.append(
+            (prior_tx["periodOfReport"], prior_tx["fiscalQuarter"], prior_tx["fiscalYear"])
+        )
+    report = _validate_period_labels(report, valid_periods)
+
     return report, tenq, current_tx, prior_tx
 
 
@@ -940,6 +1468,11 @@ def generate_point4(current_tx_form_id, prior_tx_form_id,
     """Point 4: Comparative two-call analysis — 3 sectioned calls."""
     current_tx = load_transcript(current_tx_form_id)
     prior_tx = load_transcript(prior_tx_form_id)
+
+    # Extract canonical speaker names from both transcripts
+    speaker_info = _extract_speaker_names(current_tx_form_id, prior_tx_form_id)
+    speaker_roster = _fix_firm_names(_format_speaker_roster(speaker_info))
+    canonical_names = speaker_info["all_names"]
 
     fmt = dict(
         current_q=current_tx["fiscalQuarter"],
@@ -950,7 +1483,22 @@ def generate_point4(current_tx_form_id, prior_tx_form_id,
         prior_date=prior_tx["quarterEndHuman"],
     )
 
+    cur_fy = current_tx['fiscalYear']
+    prior_fy = prior_tx['fiscalYear']
+    period_ref = (
+        f"=== PERIOD REFERENCE — USE THESE EXACT LABELS ===\n"
+        f"Prior quarter: {prior_tx['fiscalQuarter']} FY{prior_fy} "
+        f"(Quarter ending {prior_tx['quarterEndHuman']})\n"
+        f"Current quarter: {current_tx['fiscalQuarter']} FY{cur_fy} "
+        f"(Quarter ending {current_tx['quarterEndHuman']})\n"
+        f"Prior-year current quarter: {current_tx['fiscalQuarter']} FY{cur_fy - 1} (for YoY comparisons)\n"
+        f"Prior-year prior quarter: {prior_tx['fiscalQuarter']} FY{prior_fy - 1} (for YoY comparisons)\n"
+        f"Do NOT derive fiscal year from calendar year. Use ONLY the labels above."
+    )
+
     user_content = (
+        f"=== {speaker_roster} ===\n\n"
+        f"{period_ref}\n\n"
         f"=== DOCUMENT A: PRIOR QUARTER EARNINGS CALL TRANSCRIPT ===\n"
         f"Company: {prior_tx['company']}  |  {prior_tx['fiscalQuarter']} FY{prior_tx['fiscalYear']}  "
         f"|  Quarter Ending: {prior_tx['quarterEndHuman']}\n\n"
@@ -968,19 +1516,27 @@ def generate_point4(current_tx_form_id, prior_tx_form_id,
         f"Context size: {len(user_content):,} chars "
         f"(~{len(user_content) // 4:,} tokens est.)"
     )
+    print(f"  Canonical speakers: {len(canonical_names)} names extracted")
 
     print("  Section 1/3: Highlights + Changes in Tone ...")
-    s1 = _call_llm(_P4_GROUP1, user_content, model, provider)
+    s1 = _call_llm(_P4_GROUP1.format(**fmt), user_content, model, provider, canonical_names)
     print("  Section 2/3: Analysts' Focus + Common + Evolution ...")
-    s2 = _call_llm(_P4_GROUP2.format(**fmt), user_content, model, provider)
+    s2 = _call_llm(_P4_GROUP2.format(**fmt), user_content, model, provider, canonical_names)
     print("  Section 3/3: Comparison Table + Investor Insights ...")
-    s3 = _call_llm(_P4_GROUP3.format(**fmt), user_content, model, provider)
+    s3 = _call_llm(_P4_GROUP3.format(**fmt), user_content, model, provider, canonical_names)
 
     headline = (
         f"# Comparative Analysis: Quarter Ending {prior_tx['quarterEndHuman']} "
         f"vs. Quarter Ending {current_tx['quarterEndHuman']} Calls"
     )
     report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
+
+    valid_periods = [
+        (current_tx["periodOfReport"], current_tx["fiscalQuarter"], current_tx["fiscalYear"]),
+        (prior_tx["periodOfReport"], prior_tx["fiscalQuarter"], prior_tx["fiscalYear"]),
+    ]
+    report = _validate_period_labels(report, valid_periods)
+
     return report, current_tx, prior_tx
 
 
@@ -989,7 +1545,23 @@ def generate_point6(current_tx_form_id,
     """Point 6: Single call insights — 3 sectioned calls."""
     current_tx = load_transcript(current_tx_form_id)
 
+    # Extract canonical speaker names
+    speaker_info = _extract_speaker_names(current_tx_form_id)
+    speaker_roster = _fix_firm_names(_format_speaker_roster(speaker_info))
+    canonical_names = speaker_info["all_names"]
+
+    p6_fy = current_tx['fiscalYear']
+    period_ref = (
+        f"=== PERIOD REFERENCE — USE THESE EXACT LABELS ===\n"
+        f"This call: {current_tx['fiscalQuarter']} FY{p6_fy} "
+        f"(Quarter ending {current_tx['quarterEndHuman']})\n"
+        f"Prior-year same quarter: {current_tx['fiscalQuarter']} FY{p6_fy - 1} (for YoY comparisons)\n"
+        f"Do NOT derive fiscal year from calendar year. Use ONLY the labels above."
+    )
+
     user_content = (
+        f"=== {speaker_roster} ===\n\n"
+        f"{period_ref}\n\n"
         f"=== EARNINGS CALL TRANSCRIPT ===\n"
         f"Company: {current_tx['company']}  |  {current_tx['fiscalQuarter']} FY{current_tx['fiscalYear']}  "
         f"|  Quarter Ending: {current_tx['quarterEndHuman']}\n\n"
@@ -1002,17 +1574,171 @@ def generate_point6(current_tx_form_id,
         f"Context size: {len(user_content):,} chars "
         f"(~{len(user_content) // 4:,} tokens est.)"
     )
+    print(f"  Canonical speakers: {len(canonical_names)} names extracted")
 
     print("  Section 1/3: Highlights + Key Takeaways ...")
-    s1 = _call_llm(_P6_GROUP1, user_content, model, provider)
+    s1 = _call_llm(_P6_GROUP1, user_content, model, provider, canonical_names)
     print("  Section 2/3: Management Decisions + Analyst Focus ...")
-    s2 = _call_llm(_P6_GROUP2, user_content, model, provider)
+    s2 = _call_llm(_P6_GROUP2, user_content, model, provider, canonical_names)
     print("  Section 3/3: Downside Risks + Investor Insights ...")
-    s3 = _call_llm(_P6_GROUP3, user_content, model, provider)
+    s3 = _call_llm(_P6_GROUP3, user_content, model, provider, canonical_names)
 
     headline = f"# Quarter Ending {current_tx['quarterEndHuman']} Call Insights"
     report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
+
+    valid_periods = [
+        (current_tx["periodOfReport"], current_tx["fiscalQuarter"], current_tx["fiscalYear"]),
+    ]
+    report = _validate_period_labels(report, valid_periods)
+
     return report, current_tx
+
+
+# ==================================================================
+# Markdown → semantic HTML conversion
+# ==================================================================
+
+def md_to_html(md_text):
+    """Convert markdown report to semantic HTML with proper structure."""
+    lines = md_text.splitlines()
+    out = []
+    i = 0
+    in_section = False
+    in_ul = False
+
+    def _close_ul():
+        nonlocal in_ul
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+
+    def _close_section():
+        nonlocal in_section
+        _close_ul()
+        if in_section:
+            out.append("</section>")
+            in_section = False
+
+    def _inline_format(text):
+        text = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', text)
+        text = re.sub(r'(?<!\w)\*(.+?)\*(?!\w)', r'<em>\1</em>', text)
+        return text
+
+    def _clean_heading(text):
+        text = re.sub(r"\*\*(.+?)\*\*", r"\1", text.strip())
+        text = re.sub(r"__(.+?)__", r"\1", text)
+        text = re.sub(r"(?<!\w)\*(.+?)\*(?!\w)", r"\1", text)
+        text = re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"\1", text)
+        return text.strip()
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        if not stripped:
+            _close_ul()
+            i += 1
+            continue
+
+        if stripped.startswith("# ") and not stripped.startswith("## "):
+            _close_section()
+            in_section = True
+            out.append(f'<section>')
+            out.append(f'  <h1>{_clean_heading(stripped[2:])}</h1>')
+            i += 1
+            continue
+
+        if stripped.startswith("## "):
+            _close_ul()
+            if not in_section:
+                in_section = True
+                out.append('<section>')
+            out.append(f'  <h2>{_clean_heading(stripped[3:])}</h2>')
+            i += 1
+            continue
+
+        if stripped.startswith("### "):
+            _close_ul()
+            if not in_section:
+                in_section = True
+                out.append('<section>')
+            out.append(f'  <h3>{_clean_heading(stripped[4:])}</h3>')
+            i += 1
+            continue
+
+        if stripped == "---":
+            _close_section()
+            out.append('<hr />')
+            i += 1
+            continue
+
+        if stripped.startswith("|"):
+            _close_ul()
+            tbl_lines = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                tbl_lines.append(lines[i].strip())
+                i += 1
+            out.append(_table_to_html(tbl_lines))
+            continue
+
+        bullet_match = re.match(r'^(\*|-)\s+', stripped)
+        if bullet_match:
+            if not in_ul:
+                in_ul = True
+                out.append("  <ul>")
+            content = _inline_format(stripped[bullet_match.end():])
+            out.append(f"    <li><p>{content}</p></li>")
+            i += 1
+            continue
+
+        _close_ul()
+        out.append(f"  <p>{_inline_format(stripped)}</p>")
+        i += 1
+
+    _close_section()
+    return "\n".join(out)
+
+
+def _table_to_html(table_lines):
+    """Convert markdown pipe table to semantic HTML table with colgroup."""
+    rows = []
+    for tl in table_lines:
+        cells = [c.strip() for c in tl.strip("|").split("|")]
+        if all(re.match(r"^:?-+:?$", c) for c in cells):
+            continue
+        rows.append(cells)
+    if not rows:
+        return ""
+
+    n_cols = len(rows[0])
+    parts = ["  <table>"]
+    parts.append("    <colgroup>")
+    for _ in range(n_cols):
+        parts.append(f'      <col style="width: {100 // n_cols}%" />')
+    parts.append("    </colgroup>")
+
+    parts.append("    <thead>")
+    parts.append("      <tr>")
+    for cell in rows[0]:
+        cell_html = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', cell)
+        parts.append(f"        <th>{cell_html}</th>")
+    parts.append("      </tr>")
+    parts.append("    </thead>")
+
+    if len(rows) > 1:
+        parts.append("    <tbody>")
+        for row in rows[1:]:
+            parts.append("      <tr>")
+            for ci, cell in enumerate(row):
+                if ci >= n_cols:
+                    continue
+                cell_html = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', cell)
+                parts.append(f"        <td>{cell_html}</td>")
+            parts.append("      </tr>")
+        parts.append("    </tbody>")
+
+    parts.append("  </table>")
+    return "\n".join(parts)
 
 
 # ==================================================================

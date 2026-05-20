@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KG Report Feedback</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    :root {
+      --navy: #1f3864;
+      --blue: #2e74b5;
+      --light-blue: #d6e4f0;
+      --green: #27ae60;
+      --red: #e74c3c;
+      --orange: #f39c12;
+      --gray: #7f8c8d;
+      --light-gray: #f5f6fa;
+      --border: #dcdde1;
+      --text: #2c3e50;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--light-gray);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .header {
+      background: var(--navy);
+      color: white;
+      padding: 16px 32px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .header h1 { font-size: 20px; font-weight: 600; }
+    .header span { font-size: 13px; opacity: 0.7; }
+    .tabs {
+      display: flex;
+      background: white;
+      border-bottom: 2px solid var(--border);
+      padding: 0 32px;
+    }
+    .tab {
+      padding: 12px 24px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 500;
+      border-bottom: 3px solid transparent;
+      color: var(--gray);
+      transition: all 0.2s;
+    }
+    .tab:hover { color: var(--text); }
+    .tab.active { color: var(--blue); border-bottom-color: var(--blue); }
+    .content { max-width: 960px; margin: 24px auto; padding: 0 24px; }
+    .card {
+      background: white;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 24px;
+      margin-bottom: 16px;
+    }
+    .card h2 { font-size: 16px; margin-bottom: 16px; color: var(--navy); }
+    .card h3 { font-size: 14px; margin-bottom: 8px; color: var(--text); }
+    label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 4px; color: var(--text); }
+    input, select, textarea {
+      width: 100%;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 14px;
+      font-family: inherit;
+      margin-bottom: 12px;
+    }
+    textarea { resize: vertical; min-height: 80px; }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--blue); }
+    .btn {
+      padding: 8px 20px;
+      border: none;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: opacity 0.2s;
+    }
+    .btn:hover { opacity: 0.85; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--blue); color: white; }
+    .btn-success { background: var(--green); color: white; }
+    .btn-danger { background: var(--red); color: white; }
+    .btn-secondary { background: var(--gray); color: white; }
+    .btn-sm { padding: 5px 12px; font-size: 12px; }
+    .btn-row { display: flex; gap: 8px; margin-top: 12px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 12px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .badge-running { background: #fef3cd; color: #856404; }
+    .badge-completed { background: #d4edda; color: #155724; }
+    .badge-failed { background: #f8d7da; color: #721c24; }
+    .badge-approved { background: #cce5ff; color: #004085; }
+    .badge-rejected { background: #e2e3e5; color: #383d41; }
+    .diff-viewer {
+      background: #1e1e1e;
+      color: #d4d4d4;
+      padding: 16px;
+      border-radius: 6px;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      overflow-x: auto;
+      white-space: pre;
+      max-height: 500px;
+      overflow-y: auto;
+    }
+    .diff-add { color: #4ec9b0; }
+    .diff-del { color: #f44747; }
+    .diff-hunk { color: #569cd6; }
+    .diff-file { color: #dcdcaa; font-weight: bold; }
+    .drop-zone {
+      border: 2px dashed var(--border);
+      border-radius: 8px;
+      padding: 40px;
+      text-align: center;
+      color: var(--gray);
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .drop-zone:hover, .drop-zone.dragover {
+      border-color: var(--blue);
+      background: var(--light-blue);
+      color: var(--blue);
+    }
+    .feedback-item {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 16px;
+      margin-bottom: 12px;
+      position: relative;
+    }
+    .feedback-item .remove-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: none;
+      border: none;
+      color: var(--red);
+      cursor: pointer;
+      font-size: 18px;
+    }
+    .field-row { display: flex; gap: 12px; }
+    .field-row > * { flex: 1; }
+    .claude-output {
+      background: #f8f9fa;
+      padding: 16px;
+      border-radius: 6px;
+      font-family: 'SF Mono', monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      max-height: 300px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .audit-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .audit-item:last-child { border: none; }
+    .audit-item input[type="checkbox"] { margin-top: 4px; width: auto; }
+    .audit-item .details { flex: 1; font-size: 13px; }
+    .audit-item .cat { font-weight: 600; text-transform: capitalize; }
+    .spinner {
+      display: inline-block;
+      width: 16px; height: 16px;
+      border: 2px solid var(--border);
+      border-top-color: var(--blue);
+      border-radius: 50%;
+      animation: spin 0.6s linear infinite;
+      vertical-align: middle;
+      margin-right: 8px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .empty { text-align: center; color: var(--gray); padding: 40px; font-size: 14px; }
+    .collapsible-header {
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--blue);
+      margin-top: 12px;
+    }
+    .collapsible-header:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const API = '';
+
+    // ── Diff Renderer ──
+    function DiffViewer({ diff }) {
+      if (!diff) return <div className="empty">No changes</div>;
+      const lines = diff.split('\n');
+      return (
+        <div className="diff-viewer">
+          {lines.map((line, i) => {
+            let cls = '';
+            if (line.startsWith('+') && !line.startsWith('+++')) cls = 'diff-add';
+            else if (line.startsWith('-') && !line.startsWith('---')) cls = 'diff-del';
+            else if (line.startsWith('@@')) cls = 'diff-hunk';
+            else if (line.startsWith('diff ') || line.startsWith('---') || line.startsWith('+++')) cls = 'diff-file';
+            return <div key={i} className={cls}>{line}</div>;
+          })}
+        </div>
+      );
+    }
+
+    // ── Upload & Audit Tab ──
+    function UploadTab({ onAuditResults }) {
+      const [dragover, setDragover] = React.useState(false);
+      const [uploading, setUploading] = React.useState(false);
+      const [uploadResult, setUploadResult] = React.useState(null);
+      const [auditing, setAuditing] = React.useState(false);
+      const [auditResults, setAuditResults] = React.useState(null);
+      const [selected, setSelected] = React.useState(new Set());
+
+      async function handleUpload(file) {
+        setUploading(true);
+        const form = new FormData();
+        form.append('file', file);
+        try {
+          const res = await fetch(API + '/api/upload', { method: 'POST', body: form });
+          const data = await res.json();
+          setUploadResult(data);
+        } catch (e) {
+          alert('Upload failed: ' + e.message);
+        }
+        setUploading(false);
+      }
+
+      async function handleAudit() {
+        if (!uploadResult) return;
+        setAuditing(true);
+        try {
+          const res = await fetch(API + '/api/audit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(uploadResult.extract_dir),
+          });
+          const data = await res.json();
+          setAuditResults(data.issues || []);
+          setSelected(new Set(data.issues?.map((_, i) => i) || []));
+        } catch (e) {
+          alert('Audit failed: ' + e.message);
+        }
+        setAuditing(false);
+      }
+
+      function toggleItem(idx) {
+        setSelected(prev => {
+          const next = new Set(prev);
+          next.has(idx) ? next.delete(idx) : next.add(idx);
+          return next;
+        });
+      }
+
+      function sendToFeedback() {
+        const items = auditResults
+          .filter((_, i) => selected.has(i))
+          .map(issue => ({
+            category: issue.category || 'other',
+            description: issue.description || '',
+            company: issue.company || '',
+            corrupted_value: issue.corrupted_value || '',
+            correct_value: issue.correct_value || '',
+          }));
+        onAuditResults(items);
+      }
+
+      return (
+        <div>
+          <div className="card">
+            <h2>Upload Reports</h2>
+            <div
+              className={`drop-zone ${dragover ? 'dragover' : ''}`}
+              onDragOver={e => { e.preventDefault(); setDragover(true); }}
+              onDragLeave={() => setDragover(false)}
+              onDrop={e => { e.preventDefault(); setDragover(false); handleUpload(e.dataTransfer.files[0]); }}
+              onClick={() => { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.zip'; inp.onchange = e => handleUpload(e.target.files[0]); inp.click(); }}
+            >
+              {uploading
+                ? <><span className="spinner" /> Uploading...</>
+                : 'Drop reports.zip here or click to browse'}
+            </div>
+            {uploadResult && (
+              <div style={{ marginTop: 12, fontSize: 13 }}>
+                Uploaded <strong>{uploadResult.filename}</strong> — {uploadResult.count} report(s) found
+                <div className="btn-row">
+                  <button className="btn btn-primary" onClick={handleAudit} disabled={auditing}>
+                    {auditing ? <><span className="spinner" /> Auditing...</> : 'Auto-Audit Reports'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {auditResults && (
+            <div className="card">
+              <h2>Audit Results ({auditResults.length} issues found)</h2>
+              {auditResults.length === 0
+                ? <div className="empty">No issues detected</div>
+                : <>
+                    {auditResults.map((issue, i) => (
+                      <div key={i} className="audit-item">
+                        <input type="checkbox" checked={selected.has(i)} onChange={() => toggleItem(i)} />
+                        <div className="details">
+                          <span className="cat">[{issue.category}]</span>{' '}
+                          {issue.company && <strong>{issue.company}:</strong>}{' '}
+                          {issue.description}
+                          {issue.corrupted_value && (
+                            <div style={{ fontSize: 12, color: '#e74c3c' }}>
+                              "{issue.corrupted_value}" → "{issue.correct_value}"
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    <div className="btn-row">
+                      <button className="btn btn-success" onClick={sendToFeedback} disabled={selected.size === 0}>
+                        Send {selected.size} item(s) to Feedback
+                      </button>
+                    </div>
+                  </>
+              }
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ── Feedback Form Tab ──
+    function FeedbackTab({ prefillItems }) {
+      const emptyItem = { category: 'name_corruption', description: '', company: '', corrupted_value: '', correct_value: '' };
+      const [items, setItems] = React.useState(prefillItems.length > 0 ? prefillItems : [{ ...emptyItem }]);
+      const [submitting, setSubmitting] = React.useState(false);
+      const [result, setResult] = React.useState(null);
+
+      React.useEffect(() => {
+        if (prefillItems.length > 0) setItems(prefillItems);
+      }, [prefillItems]);
+
+      function updateItem(idx, field, value) {
+        setItems(prev => prev.map((item, i) => i === idx ? { ...item, [field]: value } : item));
+      }
+      function addItem() { setItems(prev => [...prev, { ...emptyItem }]); }
+      function removeItem(idx) { setItems(prev => prev.filter((_, i) => i !== idx)); }
+
+      async function submit() {
+        const valid = items.filter(it => it.description.trim() || (it.corrupted_value && it.correct_value));
+        if (valid.length === 0) { alert('Add at least one feedback item.'); return; }
+        setSubmitting(true);
+        setResult(null);
+        try {
+          const res = await fetch(API + '/api/feedback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: valid }),
+          });
+          const data = await res.json();
+          setResult(data);
+        } catch (e) {
+          alert('Submission failed: ' + e.message);
+        }
+        setSubmitting(false);
+      }
+
+      return (
+        <div>
+          <div className="card">
+            <h2>Submit Feedback</h2>
+            {items.map((item, i) => (
+              <div key={i} className="feedback-item">
+                {items.length > 1 && <button className="remove-btn" onClick={() => removeItem(i)}>x</button>}
+                <div className="field-row">
+                  <div>
+                    <label>Category</label>
+                    <select value={item.category} onChange={e => updateItem(i, 'category', e.target.value)}>
+                      <option value="name_corruption">Name Corruption</option>
+                      <option value="period_label">Period Label</option>
+                      <option value="missing_table">Missing Table</option>
+                      <option value="quote_integrity">Quote Integrity</option>
+                      <option value="other">Other</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Company (optional)</label>
+                    <input value={item.company} onChange={e => updateItem(i, 'company', e.target.value)} placeholder="e.g. Visa" />
+                  </div>
+                </div>
+                {item.category === 'name_corruption' && (
+                  <div className="field-row">
+                    <div>
+                      <label>Corrupted Value</label>
+                      <input value={item.corrupted_value} onChange={e => updateItem(i, 'corrupted_value', e.target.value)} placeholder="e.g. Tianjin Wang" />
+                    </div>
+                    <div>
+                      <label>Correct Value</label>
+                      <input value={item.correct_value} onChange={e => updateItem(i, 'correct_value', e.target.value)} placeholder="e.g. Tien-tsin Huang" />
+                    </div>
+                  </div>
+                )}
+                <label>Description</label>
+                <textarea value={item.description} onChange={e => updateItem(i, 'description', e.target.value)} placeholder="Describe the issue..." />
+              </div>
+            ))}
+            <div className="btn-row">
+              <button className="btn btn-secondary" onClick={addItem}>+ Add Issue</button>
+              <button className="btn btn-primary" onClick={submit} disabled={submitting}>
+                {submitting ? <><span className="spinner" /> Claude is fixing...</> : 'Submit & Fix'}
+              </button>
+            </div>
+          </div>
+
+          {result && (
+            <div className="card">
+              <h2>
+                Fix Result:
+                <span className={`badge badge-${result.status}`} style={{ marginLeft: 8 }}>{result.status}</span>
+              </h2>
+              {result.diff && (
+                <>
+                  <h3>Changes Made</h3>
+                  <DiffViewer diff={result.diff} />
+                </>
+              )}
+              {result.status === 'completed' && (
+                <div className="btn-row">
+                  <button className="btn btn-success" onClick={async () => {
+                    await fetch(API + `/api/jobs/${result.id}/approve`, { method: 'POST' });
+                    setResult({ ...result, status: 'approved' });
+                  }}>Approve & Commit</button>
+                  <button className="btn btn-danger" onClick={async () => {
+                    await fetch(API + `/api/jobs/${result.id}/reject`, { method: 'POST' });
+                    setResult({ ...result, status: 'rejected' });
+                  }}>Reject & Discard</button>
+                </div>
+              )}
+              {result.claude_output && (
+                <details style={{ marginTop: 12 }}>
+                  <summary className="collapsible-header">Show Claude's reasoning</summary>
+                  <div className="claude-output">{result.claude_output}</div>
+                </details>
+              )}
+              {result.error && (
+                <div style={{ marginTop: 12, color: 'var(--red)', fontSize: 13 }}>
+                  Error: {result.error}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ── History Tab ──
+    function HistoryTab() {
+      const [jobs, setJobs] = React.useState([]);
+      const [expandedId, setExpandedId] = React.useState(null);
+
+      React.useEffect(() => {
+        fetch(API + '/api/jobs').then(r => r.json()).then(setJobs);
+      }, []);
+
+      return (
+        <div className="card">
+          <h2>Fix History</h2>
+          {jobs.length === 0
+            ? <div className="empty">No fixes yet</div>
+            : jobs.map(job => (
+                <div key={job.id} style={{ borderBottom: '1px solid var(--border)', padding: '12px 0' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <strong>Job {job.id}</strong>
+                      <span className={`badge badge-${job.status}`} style={{ marginLeft: 8 }}>{job.status}</span>
+                      <span style={{ fontSize: 12, color: 'var(--gray)', marginLeft: 8 }}>
+                        {new Date(job.created_at).toLocaleString()}
+                      </span>
+                    </div>
+                    <button className="btn btn-sm btn-secondary" onClick={() => setExpandedId(expandedId === job.id ? null : job.id)}>
+                      {expandedId === job.id ? 'Collapse' : 'Details'}
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 13, marginTop: 4 }}>
+                    {job.feedback.items.map((item, i) => (
+                      <span key={i}>
+                        [{item.category}] {item.corrupted_value ? `"${item.corrupted_value}" → "${item.correct_value}"` : item.description.slice(0, 60)}
+                        {i < job.feedback.items.length - 1 ? ' | ' : ''}
+                      </span>
+                    ))}
+                  </div>
+                  {expandedId === job.id && job.diff && (
+                    <div style={{ marginTop: 12 }}>
+                      <DiffViewer diff={job.diff} />
+                    </div>
+                  )}
+                </div>
+              ))
+          }
+        </div>
+      );
+    }
+
+    // ── App ──
+    function App() {
+      const [tab, setTab] = React.useState('feedback');
+      const [prefillItems, setPrefillItems] = React.useState([]);
+
+      function handleAuditResults(items) {
+        setPrefillItems(items);
+        setTab('feedback');
+      }
+
+      return (
+        <div>
+          <div className="header">
+            <h1>KG Report Feedback</h1>
+            <span>Finance Team Feedback Loop</span>
+          </div>
+          <div className="tabs">
+            <div className={`tab ${tab === 'upload' ? 'active' : ''}`} onClick={() => setTab('upload')}>Upload & Audit</div>
+            <div className={`tab ${tab === 'feedback' ? 'active' : ''}`} onClick={() => setTab('feedback')}>Submit Feedback</div>
+            <div className={`tab ${tab === 'history' ? 'active' : ''}`} onClick={() => setTab('history')}>History</div>
+          </div>
+          <div className="content">
+            {tab === 'upload' && <UploadTab onAuditResults={handleAuditResults} />}
+            {tab === 'feedback' && <FeedbackTab prefillItems={prefillItems} />}
+            {tab === 'history' && <HistoryTab />}
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>

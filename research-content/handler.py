@@ -161,42 +161,41 @@ def _run_analysis(company, year, quarter, mode, model, provider,
         print(f"{'='*60}\n")
 
         if m == "point3":
-            for fi_idx, f in enumerate(discovery["filings"]):
-                is_older = fi_idx > 0
-                print(
-                    f"\n-- point3 for {f['filing_type']} "
-                    f"{f['filing_fq']} FY{f['filing_fy']}"
-                    f"{' (condensed)' if is_older else ''} --"
-                )
-                report_md, tenq, current_tx, prior_tx = compare_calls.generate_report(
-                    f["filing_id"], f["current_tx_id"], f["prior_tx_id"],
-                    model=model, provider=provider,
-                    condensed=is_older,
-                )
-                fq = tenq["fiscalQuarter"]
-                fy = tenq["fiscalYear"]
-                latest_fq, latest_fy = fq, fy
+            # Only generate Point 3 for the LATEST filing (current quarter).
+            f = discovery["filings"][0]
+            print(
+                f"\n-- point3 for {f['filing_type']} "
+                f"{f['filing_fq']} FY{f['filing_fy']} --"
+            )
+            report_md, tenq, current_tx, prior_tx = compare_calls.generate_report(
+                f["filing_id"], f["current_tx_id"], f["prior_tx_id"],
+                model=model, provider=provider,
+                condensed=False,
+            )
+            fq = tenq["fiscalQuarter"]
+            fy = tenq["fiscalYear"]
+            latest_fq, latest_fy = fq, fy
 
-                filing_label = tenq.get("formType") or "10-Q"
-                if prior_tx:
-                    subtitle = (
-                        f"{prior_tx['fiscalQuarter']} FY{prior_tx['fiscalYear']} "
-                        f"vs. {fq} FY{fy} — {filing_label} vs. Earnings Call Analysis"
-                    )
-                    quarter_dates = (
-                        f"Quarters ending {prior_tx['quarterEndHuman']} "
-                        f"and {tenq['quarterEndHuman']}"
-                    )
-                else:
-                    subtitle = f"{fq} FY{fy} — {filing_label} vs. Earnings Call Analysis"
-                    quarter_dates = f"Quarter ending {tenq['quarterEndHuman']}"
+            filing_label = tenq.get("formType") or "10-Q"
+            if prior_tx:
+                subtitle = (
+                    f"{prior_tx['fiscalQuarter']} FY{prior_tx['fiscalYear']} "
+                    f"vs. {fq} FY{fy} — {filing_label} vs. Earnings Call Analysis"
+                )
+                quarter_dates = (
+                    f"Quarters ending {prior_tx['quarterEndHuman']} "
+                    f"and {tenq['quarterEndHuman']}"
+                )
+            else:
+                subtitle = f"{fq} FY{fy} — {filing_label} vs. Earnings Call Analysis"
+                quarter_dates = f"Quarter ending {tenq['quarterEndHuman']}"
 
-                all_md_parts.append(report_md)
-                docx_sections.append({
-                    "md_text": report_md,
-                    "subtitle": subtitle,
-                    "quarter_dates": quarter_dates,
-                })
+            all_md_parts.append(report_md)
+            docx_sections.append({
+                "md_text": report_md,
+                "subtitle": subtitle,
+                "quarter_dates": quarter_dates,
+            })
 
         elif m == "point4":
             current_tx_id = discovery["latest_tx_id"]
@@ -253,7 +252,8 @@ def _run_analysis(company, year, quarter, mode, model, provider,
         sec["md_text"] = all_md_parts[i]
 
     combined_md = "\n\n---\n\n".join(all_md_parts)
-    return combined_md, docx_sections, company_name, latest_fq, latest_fy
+    combined_html = compare_calls.md_to_html(combined_md)
+    return combined_md, combined_html, docx_sections, company_name, latest_fq, latest_fy
 
 
 def lambda_handler(event, context):
@@ -325,7 +325,7 @@ def lambda_handler(event, context):
           f"mode={mode} provider={provider} model={model} calls={calls}")
 
     try:
-        combined_md, docx_sections, company_name, latest_fq, latest_fy = (
+        combined_md, combined_html, docx_sections, company_name, latest_fq, latest_fy = (
             _run_analysis(company, year, quarter, mode, model, provider,
                           calls=calls)
         )
@@ -375,6 +375,7 @@ def lambda_handler(event, context):
         "provider": provider,
         "model": model,
         "markdown": combined_md,
+        "html": combined_html,
         "docx_s3_key": s3_key,
         "elapsed_seconds": round(elapsed, 1),
         "word_count": len(combined_md.split()),
