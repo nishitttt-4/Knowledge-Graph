@@ -1305,6 +1305,143 @@ def _generate_headline_chart(metrics, company, output_path):
         return None
 
 
+_REVENUE_BREAKDOWN_PROMPT = """You extract revenue breakdown by segment for charting.
+
+From the provided 10-Q/10-K filing and earnings call transcripts, extract the
+revenue contribution by reportable segment (or product category / geography
+if segments are not disclosed) for the current quarter and (if a
+prior-quarter transcript is provided) the prior quarter.
+
+Return ONLY raw JSON. No prose, no markdown, no code fences.
+
+Schema:
+{
+  "current_label": "Q_ FY____",
+  "prior_label":   "Q_ FY____" or null,
+  "segments": [
+    {
+      "name": "Segment / product name",
+      "current_revenue_usd_m": number or null,
+      "prior_revenue_usd_m":   number or null
+    }
+  ]
+}
+
+Rules:
+- Revenue in MILLIONS of USD (e.g. 81797, not "$81.8B").
+- Include up to 6 of the largest segments. Skip any segment whose current
+  revenue is null.
+- If the company does not disclose segment revenue, use product / geography
+  breakdowns reported in the filing or transcript instead.
+- Use the EXACT period labels from the PERIOD REFERENCE block.
+- Do not fabricate values. Use null if a value is not disclosed.
+- Output JSON only.
+"""
+
+
+def _extract_revenue_breakdown(user_content, model, provider):
+    """Run a small focused LLM call to extract revenue breakdown as a dict.
+
+    Returns None on any failure so the caller can skip chart generation
+    rather than blocking the whole report.
+    """
+    try:
+        import json
+        client = get_client(provider)
+        resp = client.chat.completions.create(
+            model=model,
+            temperature=0.0,
+            messages=[
+                {"role": "system", "content": _REVENUE_BREAKDOWN_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+        return json.loads(raw)
+    except Exception as e:
+        print(f"  [chart] revenue breakdown extraction failed: {e}")
+        return None
+
+
+def _generate_revenue_breakdown_chart(breakdown, company, output_path):
+    """Render a grouped bar chart of revenue by segment to PNG.
+
+    Returns the output path on success, or None if matplotlib is missing,
+    data is empty, or rendering fails.
+    """
+    if not breakdown or not breakdown.get("segments"):
+        return None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import numpy as np
+    except Exception as e:
+        print(f"  [chart] matplotlib unavailable: {e}")
+        return None
+
+    segments = [s for s in (breakdown.get("segments") or [])
+                if s.get("current_revenue_usd_m") is not None]
+    if not segments:
+        return None
+
+    # Cap at top 6 segments by current revenue
+    segments = sorted(segments,
+                      key=lambda s: s.get("current_revenue_usd_m") or 0,
+                      reverse=True)[:6]
+
+    cur_label = breakdown.get("current_label") or "Current"
+    prior_label = breakdown.get("prior_label") or "Prior"
+    names = [s.get("name") or "—" for s in segments]
+    cur_vals = [s.get("current_revenue_usd_m") or 0 for s in segments]
+    prior_vals = [s.get("prior_revenue_usd_m") for s in segments]
+    has_prior = any(p is not None for p in prior_vals)
+
+    try:
+        fig, ax = plt.subplots(figsize=(max(6.0, 1.2 * len(segments)), 4.0))
+        x = np.arange(len(segments))
+        width = 0.38 if has_prior else 0.55
+
+        if has_prior:
+            p_vals = [p if p is not None else 0 for p in prior_vals]
+            b1 = ax.bar(x - width / 2, p_vals, width,
+                        label=prior_label, color="#7F9CC0")
+            b2 = ax.bar(x + width / 2, cur_vals, width,
+                        label=cur_label, color="#1F3864")
+            bar_groups = [(b1, p_vals), (b2, cur_vals)]
+        else:
+            b2 = ax.bar(x, cur_vals, width,
+                        label=cur_label, color="#1F3864")
+            bar_groups = [(b2, cur_vals)]
+
+        for bars, vals in bar_groups:
+            for b, v in zip(bars, vals):
+                if not v:
+                    continue
+                ax.text(b.get_x() + b.get_width() / 2, b.get_height(),
+                        f"{v:,.0f}", ha="center", va="bottom", fontsize=8)
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(names, rotation=20, ha="right", fontsize=9)
+        ax.set_ylabel("Revenue ($M)", fontsize=9, color="#1F3864")
+        ax.tick_params(axis="y", labelsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        if has_prior:
+            ax.legend(fontsize=8, loc="upper right", frameon=False)
+        ax.set_title(f"{company} — Revenue Breakdown by Segment",
+                     fontsize=12, color="#1F3864", weight="bold")
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=140, bbox_inches="tight")
+        plt.close(fig)
+        return output_path
+    except Exception as e:
+        print(f"  [chart] revenue breakdown rendering failed: {e}")
+        return None
+
+
 def _call_llm(system, user_content, model, provider, canonical_names=None):
     """Make a single LLM call and return the response text."""
     client = get_client(provider)
@@ -1587,6 +1724,21 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
         metrics = _extract_headline_metrics(user_content, model, provider)
         if _generate_headline_chart(metrics, tenq.get("company") or "", chart_path):
             chart_md = f"![Headline Metrics Snapshot]({chart_path})\n\n"
+
+        # Revenue-breakdown chart — placed FIRST in the report, before the
+        # headline-metrics chart. Failure is non-fatal.
+        print("  Revenue breakdown chart ...")
+        rev_chart_path = os.path.join(
+            DOWNLOADS_DIR, f"chart_revenue_breakdown_{safe_company}.png"
+        )
+        breakdown = _extract_revenue_breakdown(user_content, model, provider)
+        if _generate_revenue_breakdown_chart(
+            breakdown, tenq.get("company") or "", rev_chart_path
+        ):
+            chart_md = (
+                f"![Revenue Breakdown by Segment]({rev_chart_path})\n\n"
+                + chart_md
+            )
 
     if condensed:
         report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
