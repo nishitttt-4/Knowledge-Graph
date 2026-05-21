@@ -1820,9 +1820,9 @@ def generate_report(tenq_form_id, current_tx_form_id, prior_tx_form_id,
             pass
 
     if condensed:
-        report = f"{headline}\n\n{chart_md}{s1}\n\n{s2}\n\n{s3}"
+        report = f"{headline}\n\n{s1}\n\n{s2}\n\n{s3}"
     else:
-        report = f"{headline}\n\n{chart_md}{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
+        report = f"{headline}\n\n{s0}\n\n{s1}\n\n{s2}\n\n{s3}"
 
     valid_periods = [
         (tenq["periodOfReport"], tenq["fiscalQuarter"], tenq["fiscalYear"]),
